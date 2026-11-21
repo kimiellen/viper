@@ -9,6 +9,7 @@ description = "viper cli client: create/unlock/lock/get (DESIGN.md §3)"
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 serde_json = "1"
 viper-vault = { path = "../viper-vault" }
 zeroize = "1"

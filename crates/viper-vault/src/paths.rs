@@ -35,6 +35,14 @@ pub fn cli_identity_path() -> PathBuf {
     data_dir().join("cli.identity")
 }
 
+/// The shim's dedicated identity private key (0600) — the only client the
+/// capability matrix binds `full` to (ADR-0003). The core reads this file
+/// at approval time to derive the `full` fingerprint; the shim creates it
+/// on its first run.
+pub fn shim_identity_path() -> PathBuf {
+    data_dir().join("shim.identity")
+}
+
 fn basedir(env_var: &str, fallback_suffix: &str) -> PathBuf {
     let env = std::env::var_os(env_var).map(PathBuf::from);
     basedir_from(env, home_dir(), fallback_suffix)
