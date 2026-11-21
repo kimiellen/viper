@@ -79,7 +79,18 @@ export type Request =
   | { op: 'update-record'; bookmark_id: string; name: string; record: RecordInput }
   | { op: 'delete-record'; bookmark_id: string; name: string }
   /** 三态开关 (story 15): ⛔ / 🔔 / ✅ per client-fingerprint whitelist. */
-  | { op: 'set-socket-exposure'; bookmark_id: string; name: string; exposure: SocketExposure };
+  | { op: 'set-socket-exposure'; bookmark_id: string; name: string; exposure: SocketExposure }
+  /** `git init -b main` in the data dir (spec story 32; `full` only). */
+  | { op: 'git-init' }
+  /** `git remote add origin <remote>` (settings-page remote address). */
+  | { op: 'git-set-remote'; remote: string }
+  /** Commit the working tree with the user's message (`git add -A` + `git commit -m`). */
+  | { op: 'git-commit'; message: string }
+  /** `git pull` / `git push` pass-throughs (ADR-0002: no git logic in viper). */
+  | { op: 'git-pull' }
+  | { op: 'git-push' }
+  /** Git state for the settings UI grey logic (story 33). */
+  | { op: 'git-status' };
 
 /** Bookmark lifecycle state (mirrors model::BookmarkStatus). */
 export type BookmarkStatus = 'active' | 'archived';
@@ -192,6 +203,10 @@ export type Response =
   | { result: 'list'; bookmarks: ListBookmark[] }
   | { result: 'bookmark-created'; bookmark_id: string }
   | { result: 'record-created'; reference: string }
+  /** Git state: repo initialized? remote configured (its URL)? */
+  | { result: 'git-status'; initialized: boolean; remote: string | null }
+  /** A git operation ran; raw exit code + stdout/stderr, verbatim (ADR-0002). */
+  | { result: 'git-output'; command: string; exit_code: number; stdout: string; stderr: string }
   | { result: 'error'; code: ErrorCode; message: string };
 
 /** Handshake frames (plaintext, before the session key exists). */

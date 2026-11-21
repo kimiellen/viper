@@ -64,6 +64,11 @@ export class MockCore {
   private nextId = 1;
   private nextTagId = 1;
   private now = 1_700_000_000_000;
+  /** Manual git sync state (ADR-0002): mirrors what `.git` + remote config mean. */
+  private gitInitialized = false;
+  private gitRemote: string | null = null;
+  /** Every request received, in order (tests assert button → message). */
+  readonly requests: Request[] = [];
 
   constructor(opts: { paired?: boolean; vault?: { password: string } } = {}) {
     this.paired = opts.paired ?? false;
@@ -140,6 +145,7 @@ export class MockCore {
   }
 
   private handle(request: Request): Response {
+    this.requests.push(request);
     if (!this.paired) {
       if (request.op === 'approve-client') {
         // First-run bootstrap: approval while zero clients are approved.
@@ -408,6 +414,64 @@ export class MockCore {
         bookmark.updated_at = ++this.now;
         return { result: 'ok' };
       }
+      case 'git-status':
+        return { result: 'git-status', initialized: this.gitInitialized, remote: this.gitRemote };
+      case 'git-init':
+        this.gitInitialized = true;
+        return {
+          result: 'git-output',
+          command: 'git init -b main',
+          exit_code: 0,
+          stdout: 'Initialized empty Git repository\n',
+          stderr: '',
+        };
+      case 'git-set-remote': {
+        if (!request.remote.trim()) {
+          return { result: 'error', code: 'invalid-request', message: 'remote address must be non-empty' };
+        }
+        if (!this.gitInitialized) {
+          return {
+            result: 'git-output',
+            command: `git remote add origin ${request.remote}`,
+            exit_code: 128,
+            stdout: '',
+            stderr: 'fatal: not in a git directory\n',
+          };
+        }
+        this.gitRemote = request.remote;
+        return {
+          result: 'git-output',
+          command: `git remote add origin ${request.remote}`,
+          exit_code: 0,
+          stdout: '',
+          stderr: '',
+        };
+      }
+      case 'git-commit': {
+        if (!request.message.trim()) {
+          return { result: 'error', code: 'invalid-request', message: 'commit message must be non-empty' };
+        }
+        if (!this.gitInitialized) {
+          return {
+            result: 'git-output',
+            command: 'git add -A',
+            exit_code: 128,
+            stdout: '',
+            stderr: 'fatal: not a git repository\n',
+          };
+        }
+        return {
+          result: 'git-output',
+          command: `git add -A && git commit -m ${request.message}`,
+          exit_code: 0,
+          stdout: `[main abc1234] ${request.message}\n`,
+          stderr: '',
+        };
+      }
+      case 'git-pull':
+        return this.mockSync('git pull');
+      case 'git-push':
+        return this.mockSync('git push');
       default:
         return { result: 'error', code: 'invalid-request', message: 'unsupported by the mock' };
     }
@@ -434,5 +498,19 @@ export class MockCore {
           socketExposure: input.socket_exposure ?? { mode: 'deny' },
         };
     }
+  }
+
+  /** pull/push pass-through: fail raw (verbatim) without a remote. */
+  private mockSync(command: string): Response {
+    if (!this.gitRemote) {
+      return {
+        result: 'git-output',
+        command,
+        exit_code: 128,
+        stdout: '',
+        stderr: `fatal: no configured push destination for '${command}'\n`,
+      };
+    }
+    return { result: 'git-output', command, exit_code: 0, stdout: '', stderr: '' };
   }
 }
