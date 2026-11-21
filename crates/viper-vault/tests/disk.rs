@@ -135,6 +135,20 @@ fn invalid_model_writes_nothing() {
     );
 }
 
+#[test]
+fn open_cleans_up_stale_tmp_from_a_crashed_writer() {
+    // A core killed mid-write leaves `.vault.json.<pid>.tmp` behind; the
+    // next opener (holding the flock, so no live writer can exist) removes
+    // it instead of letting it rot next to vault.json.
+    let dir = tempfile::tempdir().unwrap();
+    let stale = dir.path().join(".vault.json.99999.tmp");
+    std::fs::write(&stale, b"torn tmp from a dead writer").unwrap();
+    let store = VaultStore::open(dir.path()).unwrap();
+    assert!(!stale.exists(), "stale tmp must be cleaned up on open");
+    store.store(&sample_vault()).unwrap();
+    assert!(store.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn vault_file_is_owner_only() {

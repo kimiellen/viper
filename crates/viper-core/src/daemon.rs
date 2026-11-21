@@ -26,6 +26,11 @@ use crate::state::Core;
 /// accepted boundary (same-UID, DESIGN.md §13).
 pub const KDF_PROFILE_ENV: &str = "VIPER_KDF_PROFILE";
 
+/// Environment variable overriding the iron-rule-2 retry interval
+/// (milliseconds; default 1000). Test-only knob, same accepted boundary as
+/// [`KDF_PROFILE_ENV`].
+pub const FLUSH_RETRY_ENV: &str = "VIPER_FLUSH_RETRY_MS";
+
 /// Run the daemon until the process is killed. Returns only on startup
 /// failure.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -54,6 +59,26 @@ pub fn run_with_paths(
     // instance fails here before it can answer any client (DESIGN.md §6.2).
     let store = VaultStore::open(&data_dir)?;
     let core = Arc::new(Mutex::new(Core::boot(store, kdf_for_create)));
+
+    // Iron rule 2 (spec story 29): after a failed write-through the core
+    // keeps serving from memory; this loop retries the flush until the disk
+    // recovers, without any client action.
+    let retry_interval = std::env::var(FLUSH_RETRY_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(std::time::Duration::from_secs(1));
+    let retry_core = Arc::clone(&core);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(retry_interval);
+        match retry_core.lock() {
+            Ok(mut core) => {
+                core.flush_if_dirty();
+            }
+            // A poisoned core cannot serve anyway; stop retrying.
+            Err(_) => return,
+        }
+    });
 
     let socket_path = runtime_dir.join("core.sock");
     if socket_path.exists() {

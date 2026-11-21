@@ -88,6 +88,10 @@ pub struct Core {
     runtime: Runtime,
     /// KDF parameters used when creating a new vault.
     kdf_for_create: KdfParams,
+    /// Iron rule 2: a write-through failed; the in-memory model holds
+    /// changes the disk does not. Retried by [`Core::flush_if_dirty`] until
+    /// the disk recovers — the core never exits over a failed write.
+    dirty: bool,
 }
 
 impl Core {
@@ -113,6 +117,39 @@ impl Core {
             store,
             runtime,
             kdf_for_create,
+            dirty: false,
+        }
+    }
+
+    /// Iron rule 2 (DESIGN.md §6.3, spec story 29): retry the write-through
+    /// after a disk failure. The in-memory model is the source of truth, so
+    /// the retry simply re-snapshots it — from the unlocked OR the locked
+    /// state. Returns true when a pending flush succeeded; false when there
+    /// was nothing to flush or the disk still rejects writes.
+    pub fn flush_if_dirty(&mut self) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        let vault = match &self.runtime {
+            Runtime::Unlocked(u) => &u.vault,
+            Runtime::Locked(vault) => vault,
+            // No in-memory vault to flush (never created, or the read-only
+            // error state where writing is forbidden anyway).
+            Runtime::NoVault | Runtime::Corrupt(_) => {
+                self.dirty = false;
+                return false;
+            }
+        };
+        match self.store.store(vault) {
+            Ok(()) => {
+                self.dirty = false;
+                eprintln!("viper-core: pending vault flush succeeded after retry");
+                true
+            }
+            Err(e) => {
+                eprintln!("viper-core: vault flush retry failed again: {e}");
+                false
+            }
         }
     }
 
@@ -128,6 +165,9 @@ impl Core {
 
     /// Handle one request. Never panics; everything is a [`Response`].
     pub fn handle(&mut self, request: &Request) -> Response {
+        // Iron rule 2: every request is also a retry opportunity for a
+        // previously failed write-through.
+        self.flush_if_dirty();
         match request {
             Request::Status => Response::Status {
                 state: self.state(),
@@ -160,8 +200,19 @@ impl Core {
             Ok(v) => v,
             Err(e) => return error(ErrorCode::Internal, e.to_string()),
         };
+        // Iron rule 2: even a failed INITIAL write must not vaporize the
+        // fresh vault — keep it in memory (unlocked), report the error, and
+        // let the retry loop persist it.
         if let Err(e) = self.store.store(&vault) {
-            return error(ErrorCode::DiskWrite, format!("initial write failed: {e}"));
+            self.runtime = Runtime::Unlocked(Unlocked::new(vault, key));
+            self.dirty = true;
+            return error(
+                ErrorCode::DiskWrite,
+                format!(
+                    "vault created in memory but the initial disk write failed: {e}; \
+                     core keeps serving from memory and retries"
+                ),
+            );
         }
         self.runtime = Runtime::Unlocked(Unlocked::new(vault, key));
         Response::Ok
@@ -274,13 +325,19 @@ impl Core {
         }
         .to_string();
         // Write-through (DESIGN.md §6.2). Iron rule 2: a failed write keeps
-        // the in-memory change; core keeps serving and reports the error.
+        // the in-memory change; core keeps serving, reports the error, and
+        // retries (see flush_if_dirty).
         if let Err(e) = self.store.store(vault) {
+            self.dirty = true;
             return error(
                 ErrorCode::DiskWrite,
-                format!("change is in memory but the disk write failed: {e}"),
+                format!(
+                    "change is in memory but the disk write failed: {e}; \
+                     core keeps serving from memory and retries"
+                ),
             );
         }
+        self.dirty = false;
         Response::PutSecret { reference }
     }
 
