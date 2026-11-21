@@ -10,7 +10,9 @@ export default defineConfig({
     name: 'viper',
     description:
       'viper password & secrets manager — management UI over viper-core (manual unlock/lock)',
-    permissions: ['nativeMessaging', 'idle'],
+    // tabs/tabGroups/storage: ticket 09 tab group snapshots (spec story
+    // 18) — extension-local chrome.storage.local only, works while locked.
+    permissions: ['nativeMessaging', 'idle', 'tabs', 'tabGroups', 'storage'],
     key: DEV_EXTENSION_KEY,
   },
 });

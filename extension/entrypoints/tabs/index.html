@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>viper — tab group snapshots</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 640px;
+        margin: 2rem auto;
+        padding: 0 1rem;
+      }
+      li {
+        margin: 0.5rem 0;
+      }
+      button {
+        margin-left: 0.5rem;
+      }
+      #status {
+        color: #666;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Tab group snapshots</h1>
+    <p id="status"></p>
+    <div>
+      <input id="snapshot-name" type="text" placeholder="snapshot name (optional)" />
+      <button id="save">Save current window</button>
+    </div>
+    <ul id="snapshot-list"></ul>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
