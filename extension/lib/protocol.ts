@@ -50,7 +50,18 @@ export type Request =
   /** Enumerate plaintext metadata (`full` capability only). */
   | { op: 'list' }
   | { op: 'approve-client'; fingerprint: string }
-  | { op: 'revoke-client'; fingerprint: string };
+  | { op: 'revoke-client'; fingerprint: string }
+  /** `git init -b main` in the data dir (spec story 32; `full` only). */
+  | { op: 'git-init' }
+  /** `git remote add origin <remote>` (settings-page remote address). */
+  | { op: 'git-set-remote'; remote: string }
+  /** Commit the working tree with the user's message (`git add -A` + `git commit -m`). */
+  | { op: 'git-commit'; message: string }
+  /** `git pull` / `git push` pass-throughs (ADR-0002: no git logic in viper). */
+  | { op: 'git-pull' }
+  | { op: 'git-push' }
+  /** Git state for the settings UI grey logic (story 33). */
+  | { op: 'git-status' };
 
 /** One bookmark in a `list` response: plaintext metadata only. */
 export interface ListBookmark {
@@ -67,6 +78,10 @@ export type Response =
   | { result: 'put-secret'; reference: string }
   | { result: 'secret'; reference: string; content: string }
   | { result: 'list'; bookmarks: ListBookmark[] }
+  /** Git state: repo initialized? remote configured (its URL)? */
+  | { result: 'git-status'; initialized: boolean; remote: string | null }
+  /** A git operation ran; raw exit code + stdout/stderr, verbatim (ADR-0002). */
+  | { result: 'git-output'; command: string; exit_code: number; stdout: string; stderr: string }
   | { result: 'error'; code: ErrorCode; message: string };
 
 /** Handshake frames (plaintext, before the session key exists). */

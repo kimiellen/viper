@@ -56,6 +56,33 @@ export class ViperClient {
   list(): Promise<Response> {
     return this.channel.call({ op: 'list' });
   }
+
+  /** Manual git sync (ADR-0002): thin wrappers, no policy. */
+
+  gitInit(): Promise<Response> {
+    return this.channel.call({ op: 'git-init' });
+  }
+
+  gitSetRemote(remote: string): Promise<Response> {
+    return this.channel.call({ op: 'git-set-remote', remote });
+  }
+
+  gitCommit(message: string): Promise<Response> {
+    return this.channel.call({ op: 'git-commit', message });
+  }
+
+  gitPull(): Promise<Response> {
+    return this.channel.call({ op: 'git-pull' });
+  }
+
+  gitPush(): Promise<Response> {
+    return this.channel.call({ op: 'git-push' });
+  }
+
+  /** Git state driving the settings UI grey logic (spec story 33). */
+  gitStatus(): Promise<Response> {
+    return this.channel.call({ op: 'git-status' });
+  }
 }
 
 /** Type guard for `error` responses (the UI branches on `code`). */

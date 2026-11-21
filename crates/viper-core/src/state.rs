@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::audit::AuditLog;
 use crate::clients::{self, Capability, ClientRegistry};
+use crate::git;
 
 /// Vault lifecycle states (DESIGN.md §6.3 iron rule 1, §7).
 enum Runtime {
@@ -105,6 +106,9 @@ pub struct Core {
     /// changes the disk does not. Retried by [`Core::flush_if_dirty`] until
     /// the disk recovers — the core never exits over a failed write.
     dirty: bool,
+    /// Git binary for the manual sync buttons (ADR-0002): `VIPER_GIT_BIN`
+    /// if set, else `git` from PATH. Read once at boot.
+    git_bin: std::ffi::OsString,
 }
 
 impl Core {
@@ -159,6 +163,7 @@ impl Core {
             clients_error,
             audit,
             dirty: false,
+            git_bin: git::configured_git_bin(),
         }
     }
 
@@ -289,9 +294,51 @@ impl Core {
                 response
             }
             Request::List => self.list(),
+            // Manual git sync (ADR-0002, spec stories 31–35): thin
+            // wrappers only. These are management operations — the
+            // capability matrix above already restricts them to `full`
+            // clients (the shim). They run regardless of the vault
+            // state: git is optional and independent of lock/unlock.
+            Request::GitInit => self.git_response(git::init(&self.git_bin, self.store.dir())),
+            Request::GitSetRemote { remote } => {
+                if remote.trim().is_empty() {
+                    return error(ErrorCode::InvalidRequest, "remote address must be non-empty");
+                }
+                self.git_response(git::set_remote(&self.git_bin, self.store.dir(), remote))
+            }
+            Request::GitCommit { message } => {
+                if message.trim().is_empty() {
+                    return error(ErrorCode::InvalidRequest, "commit message must be non-empty");
+                }
+                self.git_response(git::commit(&self.git_bin, self.store.dir(), message))
+            }
+            Request::GitPull => self.git_response(git::pull(&self.git_bin, self.store.dir())),
+            Request::GitPush => self.git_response(git::push(&self.git_bin, self.store.dir())),
+            Request::GitStatus => {
+                let (initialized, remote) = git::status(self.store.dir());
+                Response::GitStatus { initialized, remote }
+            }
             Request::ApproveClient { .. } | Request::RevokeClient { .. } => {
                 unreachable!("handled above")
             }
+        }
+    }
+
+    /// Surface a git run: raw output verbatim on success, a clear error
+    /// when the binary itself could not be spawned (e.g. git not
+    /// installed — the vault keeps working, story 31).
+    fn git_response(&self, result: std::io::Result<git::GitOutput>) -> Response {
+        match result {
+            Ok(output) => Response::GitOutput {
+                command: output.command,
+                exit_code: output.exit_code,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            },
+            Err(e) => error(
+                ErrorCode::Internal,
+                format!("failed to run git ({e}); is git installed?"),
+            ),
         }
     }
 
@@ -1012,6 +1059,207 @@ mod tests {
             std::fs::read_to_string(dir.path().join("clients.json")).unwrap(),
             "{ not json"
         );
+    }
+
+    #[test]
+    fn git_status_reflects_the_data_directory() {
+        let (mut core, dir, fp) = core_with_full_client();
+        // No repo: the grey logic sees "not initialized, no remote".
+        assert_eq!(
+            core.handle(&Request::GitStatus, &fp),
+            Response::GitStatus {
+                initialized: false,
+                remote: None
+            }
+        );
+        // Simulate what `git init` + `git remote add origin` leave behind.
+        let dotgit = dir.path().join(".git");
+        std::fs::create_dir(&dotgit).unwrap();
+        std::fs::write(
+            dotgit.join("config"),
+            "[remote \"origin\"]\n\turl = git@gitea.local:me/vault.git\n",
+        )
+        .unwrap();
+        assert_eq!(
+            core.handle(&Request::GitStatus, &fp),
+            Response::GitStatus {
+                initialized: true,
+                remote: Some("git@gitea.local:me/vault.git".into())
+            }
+        );
+    }
+
+    #[test]
+    fn git_ops_are_management_ops_full_capability_only() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        // A get-exposed client is refused every git op (ADR-0003
+        // capability matrix: management ops are `full`-only).
+        core.register_client("cli-fp", "cli");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: "cli-fp".into(),
+            },
+            &fp,
+        );
+        for request in [
+            Request::GitInit,
+            Request::GitSetRemote {
+                remote: "r".into(),
+            },
+            Request::GitCommit {
+                message: "m".into(),
+            },
+            Request::GitPull,
+            Request::GitPush,
+            Request::GitStatus,
+        ] {
+            assert!(
+                matches!(
+                    core.handle(&request, "cli-fp"),
+                    Response::Error {
+                        code: ErrorCode::Forbidden,
+                        ..
+                    }
+                ),
+                "{request:?} must be forbidden for a get-exposed client"
+            );
+            // …and for a pending client (pairing gate).
+            assert!(
+                matches!(
+                    core.handle(&request, "stranger"),
+                    Response::Error {
+                        code: ErrorCode::Pending,
+                        ..
+                    }
+                ),
+                "{request:?} must be refused for a pending client"
+            );
+        }
+    }
+
+    #[test]
+    fn git_ops_validate_arguments() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        for request in [
+            Request::GitSetRemote {
+                remote: "  ".into(),
+            },
+            Request::GitCommit {
+                message: String::new(),
+            },
+        ] {
+            assert!(matches!(
+                core.handle(&request, &fp),
+                Response::Error {
+                    code: ErrorCode::InvalidRequest,
+                    ..
+                }
+            ));
+        }
+    }
+
+    /// Real-git happy path through the dispatch (spec stories 31–33):
+    /// init works before any vault exists (git is optional), commit
+    /// captures the written vault, vault operations are unaffected.
+    #[test]
+    fn git_init_and_commit_through_dispatch_with_real_git() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("git not installed; skipping real-git dispatch test");
+            return;
+        }
+        let (mut core, dir, fp) = core_with_full_client();
+        // Git first, vault later: init must not depend on a vault.
+        let Response::GitOutput { exit_code, .. } = core.handle(&Request::GitInit, &fp) else {
+            panic!("git-init must return GitOutput")
+        };
+        assert_eq!(exit_code, 0);
+        assert_eq!(
+            core.handle(&Request::GitStatus, &fp),
+            Response::GitStatus {
+                initialized: true,
+                remote: None
+            }
+        );
+
+        // Normal vault usage is entirely unaffected by the repo.
+        assert_eq!(
+            core.handle(
+                &Request::Create {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert!(matches!(
+            put(&mut core, &fp, "email", "api-key", "s3cr3t"),
+            Response::PutSecret { .. }
+        ));
+
+        // Local commit identity for this repo only.
+        for args in [
+            &["config", "user.name", "viper test"][..],
+            &["config", "user.email", "viper@test"][..],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        let Response::GitOutput { exit_code, command, .. } = core.handle(
+            &Request::GitCommit {
+                message: "add email api-key".into(),
+            },
+            &fp,
+        ) else {
+            panic!("git-commit must return GitOutput")
+        };
+        assert_eq!(exit_code, 0);
+        assert_eq!(command, "git add -A && git commit -m add email api-key");
+        let log = std::process::Command::new("git")
+            .args(["log", "--format=%s", "-1"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "add email api-key");
+        // The vault file is what got committed.
+        let show = std::process::Command::new("git")
+            .args(["show", "--stat", "--format=", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&show.stdout).contains("vault.json"));
+    }
+
+    #[test]
+    fn git_pull_failure_is_reported_verbatim_not_interpreted() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("git not installed; skipping");
+            return;
+        }
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::GitInit, &fp);
+        // Pull with no remote: git fails, the raw output reaches the
+        // user (ADR-0002: viper does not detect or interpret this).
+        let Response::GitOutput {
+            exit_code, stderr, ..
+        } = core.handle(&Request::GitPull, &fp)
+        else {
+            panic!("git-pull must return GitOutput")
+        };
+        assert_ne!(exit_code, 0);
+        assert!(!stderr.is_empty());
     }
 
     #[test]

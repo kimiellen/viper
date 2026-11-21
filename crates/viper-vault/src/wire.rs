@@ -91,6 +91,25 @@ pub enum Request {
     /// Revoke a client: delete its fingerprint from `clients.json`,
     /// effective immediately. Same privilege rule as [`Request::ApproveClient`].
     RevokeClient { fingerprint: String },
+    /// Initialize a git repo in the data directory (`git init -b main`;
+    /// spec story 32, ADR-0002). Management op: `full` capability only.
+    GitInit,
+    /// Configure the sync remote (`git remote add origin <remote>`).
+    /// Management op: `full` capability only.
+    GitSetRemote { remote: String },
+    /// Commit the working tree with the user's message (`git add -A` +
+    /// `git commit -m <message>`). Thin wrapper, no automation
+    /// (ADR-0002). Management op: `full` capability only.
+    GitCommit { message: String },
+    /// `git pull` pass-through: raw output returned verbatim; divergence
+    /// and conflicts are the user's to resolve (ADR-0002). Management
+    /// op: `full` capability only.
+    GitPull,
+    /// `git push` pass-through (same semantics as [`Request::GitPull`]).
+    GitPush,
+    /// Git state driving the settings UI grey logic (spec story 33):
+    /// repo initialized? remote configured?
+    GitStatus,
 }
 
 /// Core → client responses (encrypted).
@@ -107,6 +126,20 @@ pub enum Response {
     Secret { reference: String, content: String },
     /// `list` succeeded; the vault's plaintext metadata (`full` only).
     List { bookmarks: Vec<ListBookmark> },
+    /// Git state for the settings UI (spec story 33): whether the data
+    /// directory is a git repo and which remote (if any) is configured.
+    GitStatus {
+        initialized: bool,
+        remote: Option<String>,
+    },
+    /// A git operation ran; raw exit code + stdout/stderr, verbatim
+    /// (ADR-0002: viper interprets nothing, the user resolves everything).
+    GitOutput {
+        command: String,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+    },
     /// The request was rejected or failed.
     Error { code: ErrorCode, message: String },
 }
@@ -276,6 +309,47 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json["op"], "put-secret");
+    }
+
+    #[test]
+    fn git_ops_are_kebab_case() {
+        for (request, tag) in [
+            (Request::GitInit, "git-init"),
+            (
+                Request::GitSetRemote {
+                    remote: "git@gitea.local:me/vault.git".into(),
+                },
+                "git-set-remote",
+            ),
+            (
+                Request::GitCommit {
+                    message: "sync".into(),
+                },
+                "git-commit",
+            ),
+            (Request::GitPull, "git-pull"),
+            (Request::GitPush, "git-push"),
+            (Request::GitStatus, "git-status"),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json["op"], tag);
+        }
+        let status = serde_json::to_value(Response::GitStatus {
+            initialized: true,
+            remote: Some("git@gitea.local:me/vault.git".into()),
+        })
+        .unwrap();
+        assert_eq!(status["result"], "git-status");
+        assert_eq!(status["initialized"], true);
+        let output = serde_json::to_value(Response::GitOutput {
+            command: "git push".into(),
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "rejected".into(),
+        })
+        .unwrap();
+        assert_eq!(output["result"], "git-output");
+        assert_eq!(output["exit_code"], 1);
     }
 
     #[test]

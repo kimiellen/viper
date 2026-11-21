@@ -81,6 +81,35 @@ export class SessionController {
     return this.run(() => this.client.list());
   }
 
+  /**
+   * Manual git sync (ADR-0002, spec stories 31–35): serialized
+   * pass-throughs. Git never changes the vault state, so these do not
+   * publish.
+   */
+  gitStatus(): Promise<Response> {
+    return this.run(() => this.client.gitStatus());
+  }
+
+  gitInit(): Promise<Response> {
+    return this.run(() => this.client.gitInit());
+  }
+
+  gitSetRemote(remote: string): Promise<Response> {
+    return this.run(() => this.client.gitSetRemote(remote));
+  }
+
+  gitCommit(message: string): Promise<Response> {
+    return this.run(() => this.client.gitCommit(message));
+  }
+
+  gitPull(): Promise<Response> {
+    return this.run(() => this.client.gitPull());
+  }
+
+  gitPush(): Promise<Response> {
+    return this.run(() => this.client.gitPush());
+  }
+
   /** Test hook: settle all queued operations. */
   async whenIdle(): Promise<void> {
     await this.queue;

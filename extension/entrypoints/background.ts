@@ -80,9 +80,23 @@ export default defineBackground(() => {
           return controller.lock();
         case 'list':
           return controller.list();
+        // Manual git sync (ADR-0002, ticket 10): the settings page's
+        // buttons, relayed to the core as-is.
+        case 'git-status':
+          return controller.gitStatus();
+        case 'git-init':
+          return controller.gitInit();
+        case 'git-set-remote':
+          return controller.gitSetRemote(request.remote);
+        case 'git-commit':
+          return controller.gitCommit(request.message);
+        case 'git-pull':
+          return controller.gitPull();
+        case 'git-push':
+          return controller.gitPush();
         default:
-          // Later tickets extend the surface (put-secret, get, git
-          // buttons, export); everything else is refused here.
+          // Later tickets extend the surface (put-secret, get,
+          // export); everything else is refused here.
           return {
             result: 'error',
             code: 'invalid-request',

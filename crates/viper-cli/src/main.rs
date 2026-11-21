@@ -118,6 +118,28 @@ fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         Response::Error { message, .. } => Err(message),
+        // The cli has no git subcommands (the buttons live in the
+        // extension); the arms exist only for exhaustiveness.
+        Response::GitStatus { initialized, remote } => {
+            println!("initialized: {initialized}");
+            println!("remote: {}", remote.as_deref().unwrap_or("(none)"));
+            Ok(())
+        }
+        Response::GitOutput {
+            command,
+            exit_code,
+            stdout,
+            stderr,
+        } => {
+            eprintln!("$ {command}");
+            print!("{stdout}");
+            eprint!("{stderr}");
+            if exit_code == 0 {
+                Ok(())
+            } else {
+                Err(format!("git exited with code {exit_code}"))
+            }
+        }
     }
 }
 
