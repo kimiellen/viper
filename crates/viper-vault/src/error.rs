@@ -23,6 +23,12 @@ pub enum Error {
     Locked,
     /// Uniqueness constraint violated (global title / per-bookmark record name).
     Duplicate(String),
+    /// Wire protocol violation or channel crypto failure (DESIGN.md §3).
+    Protocol(String),
+    /// The peer closed the connection cleanly.
+    Disconnected,
+    /// Malformed request input (bad 条目引用, empty fields, …).
+    InvalidRequest(String),
 }
 
 impl fmt::Display for Error {
@@ -36,6 +42,9 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "disk protocol error: {e}"),
             Error::Locked => write!(f, "vault is locked by another writer"),
             Error::Duplicate(m) => write!(f, "uniqueness violation: {m}"),
+            Error::Protocol(m) => write!(f, "wire protocol error: {m}"),
+            Error::Disconnected => write!(f, "peer disconnected"),
+            Error::InvalidRequest(m) => write!(f, "invalid request: {m}"),
         }
     }
 }

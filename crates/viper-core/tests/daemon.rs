@@ -1,0 +1,338 @@
+//! Seam 2 (spec §Testing Decisions): the wire protocol against a real
+//! spawned `viper-core` daemon on a temp socket.
+//!
+//! No pairing yet (ticket 03): every local client is temporarily trusted;
+//! what IS enforced here is the channel handshake, the peercred pid check,
+//! and the lock semantics.
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use viper_vault::channel::{self, Identity};
+use viper_vault::wire::{ErrorCode, Request, Response, VaultState};
+
+struct CoreHandle {
+    child: Child,
+    _tmp: TempDir,
+    data_dir: PathBuf,
+    socket: PathBuf,
+}
+
+/// Poll until the daemon accepts connections (a stale socket file from a
+/// previous core is not enough).
+fn wait_for_core(socket: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "core did not start listening");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+impl CoreHandle {
+    fn spawn() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        Self::spawn_in(tmp)
+    }
+
+    fn spawn_in(tmp: TempDir) -> Self {
+        let data_dir = tmp.path().join("data");
+        let runtime_dir = tmp.path().join("run");
+        let child = Command::new(env!("CARGO_BIN_EXE_viper-core"))
+            .env("XDG_DATA_HOME", &data_dir)
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            // Test-only fast KDF; production defaults are exercised in
+            // viper-vault's crypto tests.
+            .env("VIPER_KDF_PROFILE", "testing")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn viper-core");
+        let socket = runtime_dir.join("viper/core.sock");
+        wait_for_core(&socket);
+        CoreHandle {
+            child,
+            _tmp: tmp,
+            data_dir,
+            socket,
+        }
+    }
+
+    fn call(&self, identity: &Identity, request: &Request) -> Response {
+        viper_core::daemon::call(&self.socket, identity, request).expect("call")
+    }
+}
+
+impl Drop for CoreHandle {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+fn put(core: &CoreHandle, id: &Identity, title: &str, name: &str, content: &str) -> String {
+    let Response::PutSecret { reference } = core.call(
+        id,
+        &Request::PutSecret {
+            bookmark_title: title.into(),
+            record_name: name.into(),
+            content: content.into(),
+        },
+    ) else {
+        panic!("put-secret failed")
+    };
+    reference
+}
+
+fn get(core: &CoreHandle, id: &Identity, reference: &str) -> Response {
+    core.call(
+        id,
+        &Request::Get {
+            reference: reference.into(),
+        },
+    )
+}
+
+#[test]
+fn full_lifecycle_over_the_wire() {
+    let core = CoreHandle::spawn();
+    let alice = Identity::generate();
+
+    // First run: no vault, awaiting creation (DESIGN.md §3 首跑序列).
+    assert_eq!(
+        core.call(&alice, &Request::Status),
+        Response::Status {
+            state: VaultState::NoVault
+        }
+    );
+    assert!(matches!(
+        get(&core, &alice, "x/y"),
+        Response::Error {
+            code: ErrorCode::NoVault,
+            ..
+        }
+    ));
+
+    // Create the vault (sets the master password); starts unlocked.
+    assert_eq!(
+        core.call(
+            &alice,
+            &Request::Create {
+                master_password: "hunter2".into()
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        core.call(&alice, &Request::Status),
+        Response::Status {
+            state: VaultState::Unlocked
+        }
+    );
+
+    // Put a secret, fetch it back by 条目引用.
+    let reference = put(&core, &alice, "work email", "api-key", "s3cr3t-value");
+    assert_eq!(
+        get(&core, &alice, &reference),
+        Response::Secret {
+            reference: reference.clone(),
+            content: "s3cr3t-value".into()
+        }
+    );
+
+    // A second local client (different identity) is temporarily trusted
+    // until pairing lands (ticket 03).
+    let bob = Identity::generate();
+    assert!(matches!(
+        get(&core, &bob, &reference),
+        Response::Secret { .. }
+    ));
+
+    // Lock: the same request is now rejected with a clear code (queueing
+    // semantics arrive with ticket 07).
+    assert_eq!(core.call(&alice, &Request::Lock), Response::Ok);
+    let err = get(&core, &alice, &reference);
+    assert!(
+        matches!(
+            err,
+            Response::Error {
+                code: ErrorCode::Locked,
+                ..
+            }
+        ),
+        "locked get must be rejected, got {err:?}"
+    );
+
+    // Wrong password is a clear rejection; the vault stays locked.
+    assert!(matches!(
+        core.call(
+            &alice,
+            &Request::Unlock {
+                master_password: "hunter3".into()
+            }
+        ),
+        Response::Error {
+            code: ErrorCode::WrongPassword,
+            ..
+        }
+    ));
+    assert!(matches!(
+        get(&core, &alice, &reference),
+        Response::Error {
+            code: ErrorCode::Locked,
+            ..
+        }
+    ));
+
+    // Right password unlocks; the secret is back.
+    assert_eq!(
+        core.call(
+            &alice,
+            &Request::Unlock {
+                master_password: "hunter2".into()
+            }
+        ),
+        Response::Ok
+    );
+    assert!(matches!(
+        get(&core, &alice, &reference),
+        Response::Secret { .. }
+    ));
+}
+
+#[test]
+fn peer_lying_about_its_pid_is_rejected() {
+    let core = CoreHandle::spawn();
+    let identity = Identity::generate();
+    let mut stream = std::os::unix::net::UnixStream::connect(&core.socket).unwrap();
+    // The kernel reports our real pid via SO_PEERCRED; claiming a different
+    // one in $peer.hello must get the connection dropped.
+    let fake_pid = std::process::id().wrapping_add(1);
+    let mut session = channel::client_handshake(&mut stream, &identity, fake_pid)
+        .expect("handshake itself completes; rejection follows");
+    let plaintext = serde_json::to_vec(&Request::Status).unwrap();
+    let packet = session.seal(&plaintext).unwrap();
+    channel::write_json_frame(&mut stream, &packet).ok();
+    let result: viper_vault::Result<viper_vault::wire::Packet> =
+        channel::read_json_frame(&mut stream);
+    assert!(result.is_err(), "lying peer must be cut off");
+}
+
+#[test]
+fn corrupt_vault_at_startup_is_read_only_error_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(data_dir.join("viper")).unwrap();
+    std::fs::write(
+        data_dir.join("viper/vault.json"),
+        "<<<<<<< HEAD\nconflicted",
+    )
+    .unwrap();
+    let core = CoreHandle::spawn_in(tmp);
+    let alice = Identity::generate();
+
+    assert_eq!(
+        core.call(&alice, &Request::Status),
+        Response::Status {
+            state: VaultState::Corrupt
+        }
+    );
+    // Iron rule 1: writes are refused and the bad file is never overwritten.
+    assert!(matches!(
+        core.call(
+            &alice,
+            &Request::Create {
+                master_password: "pw".into()
+            }
+        ),
+        Response::Error {
+            code: ErrorCode::Corrupt,
+            ..
+        }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(core.data_dir.join("viper/vault.json")).unwrap(),
+        "<<<<<<< HEAD\nconflicted"
+    );
+}
+
+#[test]
+fn vault_survives_core_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let runtime_dir = tmp.path().join("run");
+    let alice = Identity::generate();
+
+    let reference = {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_viper-core"))
+            .env("XDG_DATA_HOME", &data_dir)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env("VIPER_KDF_PROFILE", "testing")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let socket = runtime_dir.join("viper/core.sock");
+        wait_for_core(&socket);
+        let call = |req: &Request| viper_core::daemon::call(&socket, &alice, req).unwrap();
+        call(&Request::Create {
+            master_password: "pw".into(),
+        });
+        let Response::PutSecret { reference } = call(&Request::PutSecret {
+            bookmark_title: "b".into(),
+            record_name: "n".into(),
+            content: "persisted".into(),
+        }) else {
+            panic!("put failed")
+        };
+        child.kill().ok();
+        child.wait().ok();
+        reference
+    };
+
+    // Second boot: the vault loads locked; unlock + get recover the secret.
+    let socket = runtime_dir.join("viper/core.sock");
+    std::fs::remove_file(&socket).ok(); // stale socket from the killed core
+    let mut child = Command::new(env!("CARGO_BIN_EXE_viper-core"))
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("VIPER_KDF_PROFILE", "testing")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_core(&socket);
+    let call = |req: &Request| viper_core::daemon::call(&socket, &alice, req).unwrap();
+    assert_eq!(
+        call(&Request::Status),
+        Response::Status {
+            state: VaultState::Locked
+        }
+    );
+    assert!(matches!(
+        call(&Request::Get {
+            reference: reference.clone()
+        }),
+        Response::Error {
+            code: ErrorCode::Locked,
+            ..
+        }
+    ));
+    assert_eq!(
+        call(&Request::Unlock {
+            master_password: "pw".into()
+        }),
+        Response::Ok
+    );
+    assert!(matches!(
+        call(&Request::Get { reference }),
+        Response::Secret { content, .. } if content == "persisted"
+    ));
+    child.kill().ok();
+    child.wait().ok();
+}

@@ -113,6 +113,15 @@ impl std::fmt::Debug for VaultKey {
     }
 }
 
+impl VaultKey {
+    /// Borrow the raw key bytes. The pointed-to allocation is heap-stable
+    /// for the key's lifetime (needed by the core daemon's `mlock`), but
+    /// callers must treat the bytes as secret and never copy or log them.
+    pub fn expose_secret(&self) -> &[u8; 32] {
+        self.inner.expose_secret()
+    }
+}
+
 /// `Argon2id(password, params.salt) -> 32-byte key` (ADR-0001: single layer).
 pub fn derive_key(password: &[u8], params: &KdfParams) -> Result<VaultKey> {
     let argon_params = Params::new(params.m, params.t, params.p, Some(32))

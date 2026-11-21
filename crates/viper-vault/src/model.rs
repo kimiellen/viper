@@ -13,6 +13,20 @@ use crate::error::{Error, Result};
 /// `header.version` written by this implementation (DESIGN.md §6.4).
 pub const HEADER_VERSION: u32 = 1;
 
+/// A fresh random UUIDv4 string (bookmark ids, DESIGN.md §4).
+pub fn new_uuid() -> String {
+    use chacha20poly1305::aead::{rand_core::RngCore, OsRng};
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant RFC 4122
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
 /// vault.json top level. Field declaration order is the serialized key order
 /// (deterministic serialization, DESIGN.md §6.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

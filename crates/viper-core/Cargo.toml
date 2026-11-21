@@ -1,0 +1,21 @@
+[package]
+name = "viper-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "viper core daemon: sole trust anchor (DESIGN.md §3)"
+
+# Deliberately NOT `[lints] workspace = true`: the workspace forbids
+# unsafe_code, but peercred (SO_PEERCRED/getpeereid) and mlock/munlock are
+# libc calls. All other workspace lints are mirrored manually.
+[lints.clippy]
+all = "warn"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+viper-vault = { path = "../viper-vault" }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"

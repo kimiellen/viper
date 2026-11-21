@@ -4,10 +4,13 @@
 //! ADR-0001 (single-layer Argon2id, no KEK), ADR-0002 (deterministic serialization
 //! is a git-diff prerequisite). Vocabulary: GLOSSARY.md.
 
+pub mod channel;
 pub mod crypto;
 pub mod disk;
 pub mod model;
+pub mod paths;
 pub mod ser;
+pub mod wire;
 
 mod error;
 pub use error::{Error, Result};
