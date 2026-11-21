@@ -49,6 +49,8 @@ impl CoreHandle {
             // Test-only fast KDF; production defaults are exercised in
             // viper-vault's crypto tests.
             .env("VIPER_KDF_PROFILE", "testing")
+            // Fast iron-rule-2 retry loop so tests don't wait seconds.
+            .env("VIPER_FLUSH_RETRY_MS", "100")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -248,6 +250,79 @@ fn peer_lying_about_its_pid_is_rejected() {
     let result: viper_vault::Result<viper_vault::wire::Packet> =
         channel::read_json_frame(&mut stream);
     assert!(result.is_err(), "lying peer must be cut off");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_write_is_retried_by_the_daemon_until_the_disk_recovers() {
+    // Iron rule 2 end-to-end (spec story 29): a failed write-through keeps
+    // the daemon alive and serving from memory; the background retry loop
+    // persists the change once the disk recovers — no client action needed.
+    use std::os::unix::fs::PermissionsExt;
+
+    let core = CoreHandle::spawn();
+    let alice = Identity::generate();
+    core.call(
+        &alice,
+        &Request::Create {
+            master_password: "hunter2".into(),
+        },
+    );
+    let vault_json = core.data_dir.join("viper/vault.json");
+    let bytes_before = std::fs::read(&vault_json).unwrap();
+
+    // The disk "fills up": no new files (tmp, .bak) can be created.
+    let vault_dir = core.data_dir.join("viper");
+    std::fs::set_permissions(&vault_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let err = core.call(
+        &alice,
+        &Request::PutSecret {
+            bookmark_title: "b".into(),
+            record_name: "n".into(),
+            content: "kept-in-memory".into(),
+        },
+    );
+    assert!(
+        matches!(
+            err,
+            Response::Error {
+                code: ErrorCode::DiskWrite,
+                ..
+            }
+        ),
+        "the failed write must be reported, got {err:?}"
+    );
+
+    // The daemon is alive, still unlocked, and the on-disk vault is
+    // untouched (the change lives in memory only).
+    assert_eq!(
+        core.call(&alice, &Request::Status),
+        Response::Status {
+            state: VaultState::Unlocked
+        }
+    );
+    assert_eq!(std::fs::read(&vault_json).unwrap(), bytes_before);
+
+    // The disk recovers; the retry loop flushes without any client action.
+    std::fs::set_permissions(&vault_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let flushed = loop {
+        let bytes = std::fs::read(&vault_json).unwrap();
+        if bytes != bytes_before {
+            break bytes; // the retry persisted the in-memory change
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the retry loop never flushed the pending change"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    // The flushed vault is intact and really contains the once-failed write.
+    let vault = viper_vault::ser::parse(&String::from_utf8(flushed).unwrap()).unwrap();
+    assert_eq!(vault.bookmarks.len(), 1);
+    assert_eq!(vault.bookmarks[0].title, "b");
+    assert_eq!(vault.bookmarks[0].records[0].name(), "n");
 }
 
 #[test]
