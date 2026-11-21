@@ -261,7 +261,9 @@ fn failed_write_is_retried_by_the_daemon_until_the_disk_recovers() {
     use std::os::unix::fs::PermissionsExt;
 
     let core = CoreHandle::spawn();
-    let alice = Identity::generate();
+    // Approved full client (shim identity, ADR-0003): pending clients are
+    // refused everything by the pairing gate (ticket 03).
+    let alice = core.approved_shim();
     core.call(
         &alice,
         &Request::Create {

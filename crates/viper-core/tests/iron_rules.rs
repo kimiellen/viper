@@ -5,6 +5,7 @@
 //! file; `.bak` recovery is a manual, out-of-band step.
 
 use viper_core::state::Core;
+use viper_vault::channel::Identity;
 use viper_vault::crypto::{self, KdfParams};
 use viper_vault::disk::VaultStore;
 use viper_vault::model::{Bookmark, Vault, VaultRecord};
@@ -28,6 +29,31 @@ fn boot(dir: &std::path::Path) -> Core {
     Core::boot(store, KdfParams::for_testing())
 }
 
+/// Boot the core and approve a `full`-capability client through the
+/// out-of-band bootstrap (the shim identity, ADR-0003) — the iron-rule
+/// tests exercise vault semantics, which pending clients never reach.
+/// Returns the approved client fingerprint. `shim.identity` and
+/// `clients.json` persist in the data dir, so the fingerprint stays
+/// approved across the "restart" re-boots below.
+fn boot_full(dir: &std::path::Path) -> (Core, String) {
+    let shim = Identity::generate();
+    shim.save(&dir.join("shim.identity")).unwrap();
+    let fp = shim.fingerprint();
+    let mut core = boot(dir);
+    core.register_client(&fp, "test shim");
+    assert_eq!(
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: fp.clone()
+            },
+            &fp
+        ),
+        Response::Ok,
+        "bootstrap approval of the shim identity"
+    );
+    (core, fp)
+}
+
 fn vault_path(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("vault.json")
 }
@@ -35,7 +61,7 @@ fn vault_path(dir: &std::path::Path) -> std::path::PathBuf {
 /// The bad file boots read-only, rejects every mutating request, and is
 /// left byte-identical — with no stray vault created next to it.
 fn assert_read_only_stall(dir: &std::path::Path, bad_bytes: &[u8]) {
-    let mut core = boot(dir);
+    let (mut core, fp) = boot_full(dir);
     assert_eq!(core.state(), VaultState::Corrupt);
     for request in [
         Request::Create {
@@ -55,7 +81,7 @@ fn assert_read_only_stall(dir: &std::path::Path, bad_bytes: &[u8]) {
     ] {
         assert!(
             matches!(
-                core.handle(&request),
+                core.handle(&request, &fp),
                 Response::Error {
                     code: ErrorCode::Corrupt,
                     ..
@@ -133,12 +159,15 @@ fn good_bak_is_never_auto_restored() {
     let bad = b"<<<<<<< HEAD\nconflicted";
     std::fs::write(vault_path(dir.path()), bad).unwrap();
 
-    let mut core = boot(dir.path());
+    let (mut core, fp) = boot_full(dir.path());
     assert_eq!(core.state(), VaultState::Corrupt);
     assert!(matches!(
-        core.handle(&Request::Unlock {
-            master_password: "pw".into()
-        }),
+        core.handle(
+            &Request::Unlock {
+                master_password: "pw".into()
+            },
+            &fp
+        ),
         Response::Error {
             code: ErrorCode::Corrupt,
             ..
@@ -183,39 +212,48 @@ fn set_mode(path: &std::path::Path, mode: u32) {
 }
 
 #[cfg(unix)]
-fn put(core: &mut Core, title: &str, name: &str, content: &str) -> Response {
-    core.handle(&Request::PutSecret {
-        bookmark_title: title.into(),
-        record_name: name.into(),
-        content: content.into(),
-    })
+fn put(core: &mut Core, fp: &str, title: &str, name: &str, content: &str) -> Response {
+    core.handle(
+        &Request::PutSecret {
+            bookmark_title: title.into(),
+            record_name: name.into(),
+            content: content.into(),
+        },
+        fp,
+    )
 }
 
 #[cfg(unix)]
-fn get(core: &mut Core, reference: &str) -> Response {
-    core.handle(&Request::Get {
-        reference: reference.into(),
-    })
+fn get(core: &mut Core, fp: &str, reference: &str) -> Response {
+    core.handle(
+        &Request::Get {
+            reference: reference.into(),
+        },
+        fp,
+    )
 }
 
 #[cfg(unix)]
 #[test]
 fn write_failure_keeps_serving_from_memory_and_retry_recovers() {
     let dir = tempfile::tempdir().unwrap();
-    let mut core = boot(dir.path());
+    let (mut core, fp) = boot_full(dir.path());
     assert_eq!(
-        core.handle(&Request::Create {
-            master_password: "pw".into()
-        }),
+        core.handle(
+            &Request::Create {
+                master_password: "pw".into()
+            },
+            &fp
+        ),
         Response::Ok
     );
-    let Response::PutSecret { reference: r1 } = put(&mut core, "b", "first", "v1") else {
+    let Response::PutSecret { reference: r1 } = put(&mut core, &fp, "b", "first", "v1") else {
         panic!("first put failed")
     };
 
     // Disk full / unwritable: the next write fails…
     set_mode(dir.path(), 0o555);
-    let err = put(&mut core, "b", "second", "v2");
+    let err = put(&mut core, &fp, "b", "second", "v2");
     assert!(
         matches!(
             err,
@@ -231,7 +269,7 @@ fn write_failure_keeps_serving_from_memory_and_retry_recovers() {
     assert_eq!(core.state(), VaultState::Unlocked);
     let r2 = format!("{}/second", r1.split('/').next().unwrap());
     assert_eq!(
-        get(&mut core, &r2),
+        get(&mut core, &fp, &r2),
         Response::Secret {
             reference: r2.clone(),
             content: "v2".into()
@@ -239,7 +277,7 @@ fn write_failure_keeps_serving_from_memory_and_retry_recovers() {
     );
     // And the old record is still there.
     assert!(matches!(
-        get(&mut core, &r1),
+        get(&mut core, &fp, &r1),
         Response::Secret { content, .. } if content == "v1"
     ));
 
@@ -255,18 +293,22 @@ fn write_failure_keeps_serving_from_memory_and_retry_recovers() {
     );
 
     // …and a full restart recovers BOTH records (the in-session change was
-    // never lost).
+    // never lost). The shim identity and clients.json persist in the data
+    // dir, so `fp` is still approved after the re-boot.
     drop(core); // release the flock before the "restart"
     let mut core = boot(dir.path());
     assert_eq!(core.state(), VaultState::Locked);
     assert_eq!(
-        core.handle(&Request::Unlock {
-            master_password: "pw".into()
-        }),
+        core.handle(
+            &Request::Unlock {
+                master_password: "pw".into()
+            },
+            &fp
+        ),
         Response::Ok
     );
     assert!(matches!(
-        get(&mut core, &r2),
+        get(&mut core, &fp, &r2),
         Response::Secret { content, .. } if content == "v2"
     ));
 }
@@ -279,12 +321,15 @@ fn failed_create_keeps_the_new_vault_in_memory_and_retries() {
     // the retry persists it.
     let dir = tempfile::tempdir().unwrap();
     // Open first (creates the lock file), THEN make the dir read-only.
-    let mut core = boot(dir.path());
+    let (mut core, fp) = boot_full(dir.path());
     set_mode(dir.path(), 0o555);
 
-    let err = core.handle(&Request::Create {
-        master_password: "pw".into(),
-    });
+    let err = core.handle(
+        &Request::Create {
+            master_password: "pw".into(),
+        },
+        &fp,
+    );
     assert!(
         matches!(
             err,
@@ -308,9 +353,12 @@ fn failed_create_keeps_the_new_vault_in_memory_and_retries() {
     let mut core = boot(dir.path());
     assert_eq!(core.state(), VaultState::Locked);
     assert_eq!(
-        core.handle(&Request::Unlock {
-            master_password: "pw".into()
-        }),
+        core.handle(
+            &Request::Unlock {
+                master_password: "pw".into()
+            },
+            &fp
+        ),
         Response::Ok
     );
 }
@@ -322,16 +370,19 @@ fn retry_after_lock_still_flushes_the_pending_change() {
     // change must survive the lock (the in-memory model is the source of
     // truth) and the retry must still flush it.
     let dir = tempfile::tempdir().unwrap();
-    let mut core = boot(dir.path());
-    core.handle(&Request::Create {
-        master_password: "pw".into(),
-    });
+    let (mut core, fp) = boot_full(dir.path());
+    core.handle(
+        &Request::Create {
+            master_password: "pw".into(),
+        },
+        &fp,
+    );
 
     set_mode(dir.path(), 0o555);
-    let Response::Error { .. } = put(&mut core, "b", "n", "secret-after-full-disk") else {
+    let Response::Error { .. } = put(&mut core, &fp, "b", "n", "secret-after-full-disk") else {
         panic!("write must fail while the disk is unwritable")
     };
-    assert_eq!(core.handle(&Request::Lock), Response::Ok);
+    assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
     assert_eq!(core.state(), VaultState::Locked);
 
     set_mode(dir.path(), 0o755);
@@ -340,9 +391,12 @@ fn retry_after_lock_still_flushes_the_pending_change() {
     drop(core); // release the flock before the "restart"
     let mut core = boot(dir.path());
     assert_eq!(
-        core.handle(&Request::Unlock {
-            master_password: "pw".into()
-        }),
+        core.handle(
+            &Request::Unlock {
+                master_password: "pw".into()
+            },
+            &fp
+        ),
         Response::Ok
     );
     let vault = ser::parse(&std::fs::read_to_string(vault_path(dir.path())).unwrap()).unwrap();

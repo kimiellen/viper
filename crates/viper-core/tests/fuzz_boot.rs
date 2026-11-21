@@ -19,7 +19,7 @@ proptest! {
 
         // State probing and requests must be handled, not panic.
         let _ = core.state();
-        let _ = core.handle(&Request::Status);
+        let _ = core.handle(&Request::Status, "fuzz-client");
 
         // A file that failed to parse is in the read-only error state; one
         // that parsed is locked. Either way it is byte-identical on disk.
