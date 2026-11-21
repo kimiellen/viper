@@ -204,16 +204,38 @@ impl EncryptedEnvelope {
     }
 }
 
-/// Encrypt one sensitive field with XChaCha20-Poly1305 and a fresh random nonce.
-pub fn encrypt_field(key: &VaultKey, plaintext: &[u8]) -> Result<EncryptedEnvelope> {
-    let cipher = XChaCha20Poly1305::new_from_slice(key.inner.expose_secret())
-        .map_err(|e| Error::KeyDerivation(e.to_string()))?;
+/// A fresh random 24-byte nonce for [`encrypt_field_with_nonce`] callers
+/// that want production-grade randomness through an injected source.
+pub fn random_nonce() -> [u8; NONCE_LEN] {
     let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let data = cipher
-        .encrypt(&nonce, plaintext)
-        .map_err(|_| Error::KeyDerivation("encryption failed (plaintext too large)".to_string()))?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     nonce_bytes.copy_from_slice(&nonce);
+    nonce_bytes
+}
+
+/// Encrypt one sensitive field with XChaCha20-Poly1305 and a fresh random nonce.
+pub fn encrypt_field(key: &VaultKey, plaintext: &[u8]) -> Result<EncryptedEnvelope> {
+    encrypt_field_with_nonce(key, plaintext, random_nonce())
+}
+
+/// Encrypt one sensitive field with a caller-supplied nonce.
+///
+/// Production callers must use [`encrypt_field`] (random nonce). This
+/// variant exists for deterministic golden tests and migration tooling
+/// where reproducible bytes are required; reusing a nonce for two different
+/// plaintexts under the same key breaks XChaCha20-Poly1305, so callers own
+/// nonce uniqueness.
+pub fn encrypt_field_with_nonce(
+    key: &VaultKey,
+    plaintext: &[u8],
+    nonce_bytes: [u8; NONCE_LEN],
+) -> Result<EncryptedEnvelope> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key.inner.expose_secret())
+        .map_err(|e| Error::KeyDerivation(e.to_string()))?;
+    let nonce = XNonce::from_slice(&nonce_bytes);
+    let data = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|_| Error::KeyDerivation("encryption failed (plaintext too large)".to_string()))?;
     EncryptedEnvelope::from_raw_parts(ENVELOPE_VERSION.to_string(), nonce_bytes, data)
 }
 

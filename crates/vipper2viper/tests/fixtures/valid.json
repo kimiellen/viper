@@ -1,0 +1,71 @@
+{
+  "app": "vipper",
+  "version": 2,
+  "exportedAt": 1763400000000,
+  "bookmarks": [
+    {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "title": "Old Forum",
+      "remarks": "",
+      "tags": [],
+      "linkedInfos": [],
+      "urls": [{ "url": "https://forum.example.org", "match": "prefix" }],
+      "accounts": [],
+      "records": [],
+      "status": "archived",
+      "createdAt": 1763200000000,
+      "updatedAt": 1763210000000,
+      "lastUsedAt": 1763210000000
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "title": "Example Mail",
+      "remarks": "fake entry for tests",
+      "tags": ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+      "linkedInfos": ["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"],
+      "urls": [
+        { "url": "https://mail.example.com/login", "match": "exact" },
+        { "url": "mail.example.com", "match": "host" }
+      ],
+      "accounts": [
+        { "username": "alice@example.com", "password": "FAKE-PASSWORD-NOT-REAL" },
+        { "username": "alice-empty@example.com", "password": "" }
+      ],
+      "records": [
+        { "template": "secret", "name": "api-key", "content": "FAKE-SECRET-000000" },
+        { "template": "note", "name": "recovery-codes-note", "content": "these are invented codes" },
+        {
+          "template": "ssh-key",
+          "name": "laptop-key",
+          "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKEKEYMATERIAL\n-----END OPENSSH PRIVATE KEY-----",
+          "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEfakefakefakefakefakefakefakefakefake alice@example",
+          "comment": "alice@example"
+        }
+      ],
+      "status": "active",
+      "createdAt": 1763300000000,
+      "updatedAt": 1763390000000,
+      "lastUsedAt": 1763395000000
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "title": "Empty Corner Case",
+      "remarks": "",
+      "tags": [],
+      "linkedInfos": [],
+      "urls": [{ "url": "minimal.example.net", "match": "host" }],
+      "accounts": [],
+      "records": [],
+      "status": "active",
+      "createdAt": 1763350000000,
+      "updatedAt": 1763350000000,
+      "lastUsedAt": 1763350000000
+    }
+  ],
+  "tags": [
+    { "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "name": "communication", "color": "sapphire" }
+  ],
+  "linkedInfos": [
+    { "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "name": "backup-email", "value": "alice-backup@example.net" }
+  ]
+}

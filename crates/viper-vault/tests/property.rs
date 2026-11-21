@@ -202,11 +202,12 @@ fn model_supports_tags_and_linked_infos() {
     vault.tags.push(Tag {
         id: "tag-1".to_string(),
         name: "finance".to_string(),
+        color: "sapphire".to_string(),
     });
     vault.linked_infos.push(LinkedInfo {
         id: "li-1".to_string(),
         name: "docs".to_string(),
-        url: "https://example.com/docs".to_string(),
+        value: "https://example.com/docs".to_string(),
     });
     let mut b = Bookmark::new("id-1".to_string(), "bank".to_string(), 0);
     b.tags = vec!["tag-1".to_string()];
@@ -214,6 +215,6 @@ fn model_supports_tags_and_linked_infos() {
     vault.add_bookmark(b).unwrap();
     let parsed = ser::parse(&ser::serialize(&vault).unwrap()).unwrap();
     assert_eq!(parsed.tags[0].name, "finance");
-    assert_eq!(parsed.linked_infos[0].url, "https://example.com/docs");
+    assert_eq!(parsed.linked_infos[0].value, "https://example.com/docs");
     assert_eq!(parsed.bookmarks[0].linked_infos, vec!["li-1".to_string()]);
 }

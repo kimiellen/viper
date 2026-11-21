@@ -1,0 +1,18 @@
+[package]
+name = "vipper2viper"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "vipper2viper: one-shot migration from vipper VaultExport v2 plaintext JSON to a viper vault (DESIGN.md §10)"
+
+[lints]
+workspace = true
+
+[dependencies]
+viper-vault = { path = "../viper-vault" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
