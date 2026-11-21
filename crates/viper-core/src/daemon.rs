@@ -84,6 +84,11 @@ pub fn run_with_paths(
 fn handle_connection(mut stream: UnixStream, core: Arc<Mutex<Core>>) -> viper_vault::Result<()> {
     let (mut session, intro) = channel::server_handshake(&mut stream)?;
     peers::verify_peer(&stream, intro.pid).map_err(Error::Protocol)?;
+    // Pairing registration (DESIGN.md §3): first connect enters the
+    // fingerprint (+ user-given name) into clients.json as pending.
+    core.lock()
+        .map_err(|_| Error::Protocol("core state poisoned".to_string()))?
+        .register_client(&intro.fingerprint, &intro.name);
     loop {
         let packet: viper_vault::wire::Packet = channel::read_json_frame(&mut stream)?;
         let plaintext = session.open(&packet)?;
@@ -92,7 +97,7 @@ fn handle_connection(mut stream: UnixStream, core: Arc<Mutex<Core>>) -> viper_va
         let response = core
             .lock()
             .map_err(|_| Error::Protocol("core state poisoned".to_string()))?
-            .handle(&request);
+            .handle(&request, &intro.fingerprint);
         let plaintext =
             serde_json::to_vec(&response).map_err(|e| Error::Serialize(e.to_string()))?;
         let packet = session.seal(&plaintext)?;
@@ -120,7 +125,8 @@ pub fn call(
     request: &Request,
 ) -> viper_vault::Result<Response> {
     let mut stream = UnixStream::connect(socket_path)?;
-    let mut session = channel::client_handshake(&mut stream, identity, std::process::id())?;
+    let mut session =
+        channel::client_handshake(&mut stream, identity, std::process::id(), "test-client")?;
     let plaintext = serde_json::to_vec(request).map_err(|e| Error::Serialize(e.to_string()))?;
     let packet = session.seal(&plaintext)?;
     channel::write_json_frame(&mut stream, &packet)?;

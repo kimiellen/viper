@@ -8,6 +8,8 @@
 //!   socket (0600), with peercred same-UID + pid verification against the
 //!   `$peer.hello` frame (DESIGN.md §3).
 
+pub mod audit;
+pub mod clients;
 pub mod daemon;
 pub mod peers;
 pub mod state;

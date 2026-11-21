@@ -69,6 +69,14 @@ impl Identity {
         }
     }
 
+    /// Reconstruct an identity from its 32 raw secret bytes (the on-disk
+    /// format written by [`Identity::save`]).
+    pub fn from_raw(raw: [u8; 32]) -> Self {
+        Identity {
+            secret: StaticSecret::from(raw),
+        }
+    }
+
     /// Load the identity private key from `path`, generating and persisting
     /// a new one (mode 0600, owner-only from creation) if absent.
     pub fn load_or_generate(path: &Path) -> Result<Self> {
@@ -240,11 +248,13 @@ impl Session {
 }
 
 /// Client side of the handshake: send `$peer.hello` (self-reported pid,
-/// identity + ephemeral pubkeys), read `$peer.welcome`, derive the session.
+/// identity + ephemeral pubkeys, user-given display name), read
+/// `$peer.welcome`, derive the session.
 pub fn client_handshake<S: Read + Write>(
     stream: &mut S,
     identity: &Identity,
     pid: u32,
+    name: &str,
 ) -> Result<Session> {
     let ephemeral = StaticSecret::random_from_rng(OsRng);
     let ephemeral_pub = PublicKey::from(&ephemeral).to_bytes();
@@ -252,6 +262,7 @@ pub fn client_handshake<S: Read + Write>(
         pid,
         identity: B64.encode(identity.public_key()),
         ephemeral: B64.encode(ephemeral_pub),
+        name: name.to_string(),
     };
     write_json_frame(stream, &hello)?;
 
@@ -279,6 +290,8 @@ pub struct PeerIntro {
     pub identity: [u8; 32],
     /// Identity fingerprint (pairing handle).
     pub fingerprint: String,
+    /// User-given display name (stored in `clients.json` at registration).
+    pub name: String,
 }
 
 /// Server side of the handshake: read `$peer.hello`, answer
@@ -290,6 +303,7 @@ pub fn server_handshake<S: Read + Write>(stream: &mut S) -> Result<(Session, Pee
         pid,
         identity,
         ephemeral,
+        name,
     } = hello
     else {
         return Err(Error::Protocol(
@@ -316,6 +330,7 @@ pub fn server_handshake<S: Read + Write>(stream: &mut S) -> Result<(Session, Pee
             pid,
             identity,
             fingerprint: hex_lower(&Sha256::digest(identity)),
+            name,
         },
     ))
 }
@@ -392,7 +407,7 @@ mod tests {
     fn connected_pair() -> (Session, Session) {
         let (mut client_io, mut server_io) = std::os::unix::net::UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || server_handshake(&mut server_io).unwrap().0);
-        let client = client_handshake(&mut client_io, &Identity::generate(), 1234).unwrap();
+        let client = client_handshake(&mut client_io, &Identity::generate(), 1234, "test").unwrap();
         let server = server.join().unwrap();
         (client, server)
     }

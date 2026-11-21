@@ -69,6 +69,12 @@ impl VaultStore {
         self.dir.join(VAULT_FILE)
     }
 
+    /// The data directory (also home of the per-device security records:
+    /// `clients.json`, `audit.log`, `shim.identity` — DESIGN.md §11.3).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Whether a vault file exists.
     pub fn exists(&self) -> bool {
         self.vault_path().is_file()

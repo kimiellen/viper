@@ -1,7 +1,11 @@
 //! Seam 2 end-to-end (spec §Testing Decisions): the real `viper-cli`
-//! binary against the real `viper-core` daemon on a temp socket — the
-//! ticket-02 minimal loop: create → unlock → put → get → lock → get
-//! rejected → unlock → get.
+//! binary against the real `viper-core` daemon on a temp socket.
+//!
+//! Ticket 03 changed the loop: the cli identity is `get-exposed` (get by
+//! 条目引用 only, ADR-0003), so `create`/`unlock`/`lock`/`list` run
+//! through the shim channel (protocol level here; the shim binary is a
+//! later ticket). The cli binary's job: `get`, and the out-of-band
+//! `pairing approve`/`revoke`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -17,6 +21,7 @@ struct Rig {
     socket: PathBuf,
     data_home: PathBuf,
     runtime_dir: PathBuf,
+    shim: Identity,
 }
 
 impl Rig {
@@ -24,6 +29,11 @@ impl Rig {
         let tmp = tempfile::tempdir().unwrap();
         let data_home = tmp.path().join("data-home");
         let runtime_dir = tmp.path().join("run");
+        // The shim's dedicated identity key file (ADR-0003) lives in the
+        // data dir; deployed by the (later-ticket) shim itself.
+        std::fs::create_dir_all(data_home.join("viper")).unwrap();
+        let shim = Identity::generate();
+        shim.save(&data_home.join("viper/shim.identity")).unwrap();
         let core = Command::new(viper_core_bin())
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", tmp.path().join("config"))
@@ -48,6 +58,7 @@ impl Rig {
             socket,
             data_home,
             runtime_dir,
+            shim,
         }
     }
 
@@ -73,23 +84,59 @@ impl Rig {
         child.wait_with_output().unwrap()
     }
 
-    /// Protocol-level put (no `put` cli subcommand in ticket 02; the wire
-    /// message exists for the extension/CRUD tickets).
-    fn put(&self, title: &str, name: &str, content: &str) -> String {
-        let identity = Identity::generate();
-        let Response::PutSecret { reference } = viper_core::daemon::call(
-            &self.socket,
-            &identity,
-            &Request::PutSecret {
-                bookmark_title: title.into(),
-                record_name: name.into(),
-                content: content.into(),
-            },
-        )
-        .unwrap() else {
+    /// Protocol-level call through the shim channel (`full` capability).
+    fn shim_call(&self, request: &Request) -> Response {
+        viper_core::daemon::call(&self.socket, &self.shim, request).unwrap()
+    }
+
+    /// The fingerprint of the cli binary's identity (created on its first
+    /// invocation).
+    fn cli_fingerprint(&self) -> String {
+        Identity::load_or_generate(&self.data_home.join("viper/cli.identity"))
+            .unwrap()
+            .fingerprint()
+    }
+
+    /// Full setup: approve the shim (via the cli binary, exercising the
+    /// out-of-band bootstrap), create the vault, put one secret; returns
+    /// the 条目引用.
+    fn provision(&self) -> String {
+        // The shim registers (first connect: pending, refused).
+        assert!(matches!(
+            self.shim_call(&Request::Status),
+            Response::Error { .. }
+        ));
+        // Out-of-band approval through the real cli binary — the first-run
+        // bootstrap (zero approved clients), exactly the deployed flow.
+        let out = self.cli(&["pairing", "approve", &self.shim.fingerprint()], "");
+        assert!(
+            out.status.success(),
+            "pairing approve failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            self.shim_call(&Request::Create {
+                master_password: "pw".into(),
+            }),
+            Response::Ok
+        );
+        let Response::PutSecret { reference } = self.shim_call(&Request::PutSecret {
+            bookmark_title: "work email".into(),
+            record_name: "api-key".into(),
+            content: "s3cr3t-value".into(),
+        }) else {
             panic!("put-secret failed")
         };
         reference
+    }
+
+    fn approve(&self, fingerprint: &str) {
+        assert_eq!(
+            self.shim_call(&Request::ApproveClient {
+                fingerprint: fingerprint.into(),
+            }),
+            Response::Ok
+        );
     }
 }
 
@@ -109,18 +156,12 @@ fn viper_core_bin() -> PathBuf {
 }
 
 #[test]
-fn minimal_loop_via_real_binaries() {
+fn cli_get_loop_with_pairing_and_capability_matrix() {
     let rig = Rig::start();
+    let reference = rig.provision();
 
-    // create: master password on stdin; the vault starts unlocked.
-    let out = rig.cli(&["create"], "correct horse\n");
-    assert!(
-        out.status.success(),
-        "create failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // The cli identity key exists, owner-only (DESIGN.md §3).
+    // The cli identity key exists, owner-only (DESIGN.md §3), and is
+    // registered pending: get is refused with an actionable message.
     let identity_path: &Path = &rig.data_home.join("viper/cli.identity");
     #[cfg(unix)]
     {
@@ -131,9 +172,17 @@ fn minimal_loop_via_real_binaries() {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "identity private key must be 0600");
     }
+    let out = rig.cli(&["get", &reference], "");
+    assert!(!out.status.success(), "pending get must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("pending pairing approval"),
+        "clear rejection, got: {stderr}"
+    );
 
-    // put a secret (protocol level), get it back via the real cli.
-    let reference = rig.put("work email", "api-key", "s3cr3t-value");
+    // Out-of-band approval (via the full channel): the cli identity is
+    // bound get-exposed.
+    rig.approve(&rig.cli_fingerprint());
     let out = rig.cli(&["get", &reference], "");
     assert!(
         out.status.success(),
@@ -142,27 +191,79 @@ fn minimal_loop_via_real_binaries() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "s3cr3t-value\n");
 
-    // lock: the same get is rejected with a clear message.
-    let out = rig.cli(&["lock"], "");
-    assert!(out.status.success());
+    // Capability matrix: get-exposed means get-only — no list, no
+    // create/unlock/lock (spec story 21).
+    for args in [
+        vec!["list"],
+        vec!["create"],
+        vec!["lock"],
+        vec!["unlock"],
+    ] {
+        let out = rig.cli(&args, "pw\n");
+        assert!(!out.status.success(), "{args:?} must fail for get-exposed");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("get-exposed"),
+            "{args:?}: clear capability rejection, got: {stderr}"
+        );
+    }
+
+    // The full channel drives the vault lifecycle: lock rejects the get,
+    // unlock restores it.
+    assert_eq!(rig.shim_call(&Request::Lock), Response::Ok);
     let out = rig.cli(&["get", &reference], "");
     assert!(!out.status.success(), "locked get must fail");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("locked"), "clear rejection, got: {stderr}");
-
-    // unlock with the wrong password fails; with the right one, get works.
-    let out = rig.cli(&["unlock"], "wrong password\n");
-    assert!(!out.status.success());
-    let out = rig.cli(&["unlock"], "correct horse\n");
-    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("locked"));
+    assert_eq!(
+        rig.shim_call(&Request::Unlock {
+            master_password: "pw".into(),
+        }),
+        Response::Ok
+    );
     let out = rig.cli(&["get", &reference], "");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "s3cr3t-value\n");
+
+    // Revocation is immediate (spec story 24).
+    assert_eq!(
+        rig.shim_call(&Request::RevokeClient {
+            fingerprint: rig.cli_fingerprint(),
+        }),
+        Response::Ok
+    );
+    let out = rig.cli(&["get", &reference], "");
+    assert!(!out.status.success(), "revoked get must fail");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pending pairing approval"));
+}
+
+#[test]
+fn pairing_revoke_via_cli_binary() {
+    let rig = Rig::start();
+    // A random client connects (registers pending). Revoke it via the cli
+    // binary — allowed during the first-run bootstrap (zero approved).
+    let stranger = Identity::generate();
+    assert!(matches!(
+        viper_core::daemon::call(&rig.socket, &stranger, &Request::Status).unwrap(),
+        Response::Error { .. }
+    ));
+    let out = rig.cli(&["pairing", "revoke", &stranger.fingerprint()], "");
+    assert!(
+        out.status.success(),
+        "revoke failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Once a client IS approved, the bootstrap closes and the (pending)
+    // cli identity can no longer administer pairing.
+    rig.approve(&rig.shim.fingerprint());
+    let out = rig.cli(&["pairing", "approve", &stranger.fingerprint()], "");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("full client"));
 }
 
 #[test]
 fn unknown_reference_fails_clearly() {
     let rig = Rig::start();
-    assert!(rig.cli(&["create"], "pw\n").status.success());
+    rig.provision();
+    rig.approve(&rig.cli_fingerprint());
     let out = rig.cli(&["get", "00000000-0000-4000-8000-000000000000/nope"], "");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("no bookmark"));

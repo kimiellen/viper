@@ -6,8 +6,11 @@
 use viper_vault::crypto::{decrypt_field, encrypt_field, KdfParams, VaultKey};
 use viper_vault::disk::VaultStore;
 use viper_vault::model::{Bookmark, Vault, VaultRecord};
-use viper_vault::wire::{EntryRef, ErrorCode, Request, Response, VaultState};
+use viper_vault::wire::{EntryRef, ErrorCode, ListBookmark, Request, Response, VaultState};
 use zeroize::Zeroizing;
+
+use crate::audit::AuditLog;
+use crate::clients::{self, Capability, ClientRegistry};
 
 /// Vault lifecycle states (DESIGN.md §6.3 iron rule 1, §7).
 enum Runtime {
@@ -88,12 +91,23 @@ pub struct Core {
     runtime: Runtime,
     /// KDF parameters used when creating a new vault.
     kdf_for_create: KdfParams,
+    /// Pairing registry (`clients.json`): who may connect with which
+    /// capability (DESIGN.md §3; ADR-0003).
+    clients: ClientRegistry,
+    /// Set when `clients.json` failed to parse at boot: the core fails
+    /// closed (every request refused) until the file is fixed manually —
+    /// a corrupt pairing state is never silently reset or overwritten.
+    clients_error: Option<String>,
+    /// Append-only audit log of every secret read (`audit.log`,
+    /// spec stories 25–26).
+    audit: AuditLog,
 }
 
 impl Core {
     /// Boot the core over an opened store: load the vault if present
     /// (locked — no key yet); a parse failure enters the read-only error
-    /// state (iron rule 1).
+    /// state (iron rule 1). Also loads the per-device security records
+    /// (`clients.json`, `audit.log`) from the data directory.
     pub fn boot(store: VaultStore, kdf_for_create: KdfParams) -> Self {
         let runtime = if store.exists() {
             match store.load() {
@@ -109,10 +123,37 @@ impl Core {
         } else {
             Runtime::NoVault
         };
+        let (clients, clients_error) = match ClientRegistry::load(store.dir()) {
+            Ok(c) => (c, None),
+            Err(e) => {
+                eprintln!(
+                    "viper-core: clients.json failed to load ({e}); \
+                     failing closed: no client is served until the file is fixed"
+                );
+                (
+                    ClientRegistry::load(std::path::Path::new("/nonexistent"))
+                        .expect("missing file is an empty registry"),
+                    Some(e.to_string()),
+                )
+            }
+        };
+        let audit = match AuditLog::open(store.dir()) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!(
+                    "viper-core: audit.log failed to open ({e}); \
+                     serving with an in-memory audit log"
+                );
+                AuditLog::detached(store.dir())
+            }
+        };
         Core {
             store,
             runtime,
             kdf_for_create,
+            clients,
+            clients_error,
+            audit,
         }
     }
 
@@ -126,8 +167,65 @@ impl Core {
         }
     }
 
-    /// Handle one request. Never panics; everything is a [`Response`].
-    pub fn handle(&mut self, request: &Request) -> Response {
+    /// First-connect pairing registration (DESIGN.md §3): unknown
+    /// fingerprints enter `clients.json` as pending and get NOTHING until
+    /// out-of-band approval.
+    pub fn register_client(&mut self, fingerprint: &str, name: &str) {
+        if self.clients_error.is_some() {
+            return;
+        }
+        if let Err(e) = self.clients.register(fingerprint, name) {
+            eprintln!("viper-core: failed to persist pairing registration: {e}");
+        }
+    }
+
+    /// Handle one request from the connection's client (identified by its
+    /// identity fingerprint). Never panics; everything is a [`Response`].
+    ///
+    /// Order: pairing administration (privileged) → pairing gate →
+    /// capability matrix → dispatch. Secret reads are audited, denials
+    /// included (spec story 25).
+    pub fn handle(&mut self, request: &Request, client: &str) -> Response {
+        // clients.json failed to parse at boot: fail closed.
+        if let Some(e) = &self.clients_error {
+            return error(
+                ErrorCode::Corrupt,
+                format!("clients.json failed to parse ({e}); fix it manually and restart the core"),
+            );
+        }
+        // Out-of-band pairing administration stays reachable for the
+        // first-run bootstrap; it carries its own authorization rule.
+        match request {
+            Request::ApproveClient { fingerprint } => {
+                return self.approve_client(client, fingerprint)
+            }
+            Request::RevokeClient { fingerprint } => return self.revoke_client(client, fingerprint),
+            _ => {}
+        }
+        // Pairing gate: pending (or unknown) clients get NOTHING.
+        let Some(capability) = self.clients.capability_of(client) else {
+            if let Request::Get { reference } = request {
+                self.audit(client, reference, ErrorCode::Pending.as_str());
+            }
+            return error(
+                ErrorCode::Pending,
+                format!(
+                    "client {client} is pending pairing approval; \
+                     run `viper-cli pairing approve {client}`"
+                ),
+            );
+        };
+        // Capability matrix (ADR-0003): get-exposed clients may `get` by
+        // 条目引用 only — no list/enumeration, no management operations.
+        if capability == Capability::GetExposed
+            && !matches!(request, Request::Status | Request::Get { .. })
+        {
+            return error(
+                ErrorCode::Forbidden,
+                "client capability is get-exposed: only `get` by 条目引用 is allowed \
+                 (no list, no management operations)",
+            );
+        }
         match request {
             Request::Status => Response::Status {
                 state: self.state(),
@@ -140,7 +238,116 @@ impl Core {
                 record_name,
                 content,
             } => self.put_secret(bookmark_title, record_name, content),
-            Request::Get { reference } => self.get(reference),
+            Request::Get { reference } => {
+                let response = self.get(reference);
+                let result = match &response {
+                    Response::Secret { .. } => "ok",
+                    Response::Error { code, .. } => code.as_str(),
+                    _ => "internal",
+                };
+                self.audit(client, reference, result);
+                response
+            }
+            Request::List => self.list(),
+            Request::ApproveClient { .. } | Request::RevokeClient { .. } => {
+                unreachable!("handled above")
+            }
+        }
+    }
+
+    /// Out-of-band approval authorization (documented choice, ticket 03):
+    /// approve/revoke are accepted from an approved `full` client, or from
+    /// any local client while NO client is approved yet — the first-run
+    /// bootstrap, when the user runs `viper-cli pairing approve` before
+    /// anything is paired (DESIGN.md §3 首跑序列). This is a management
+    /// boundary, not a security boundary (ADR-0003): every caller here is
+    /// already a verified same-UID local peer.
+    fn pairing_admin_authorized(&self, caller: &str) -> bool {
+        self.clients.approved_count() == 0
+            || self.clients.capability_of(caller) == Some(Capability::Full)
+    }
+
+    fn approve_client(&mut self, caller: &str, target: &str) -> Response {
+        if !self.pairing_admin_authorized(caller) {
+            return error(
+                ErrorCode::Forbidden,
+                "client approval requires an approved full client \
+                 (or the first-run bootstrap, before any client is approved)",
+            );
+        }
+        // Capability derivation (ADR-0003): only the shim's dedicated
+        // identity approves as `full`; everything else is `get-exposed`.
+        // Derived by the core from the shim.identity key file — never
+        // claimed by the caller.
+        let shim = clients::shim_fingerprint(self.store.dir());
+        let capability = if shim.as_deref() == Some(target) {
+            Capability::Full
+        } else {
+            Capability::GetExposed
+        };
+        match self.clients.approve(target, capability) {
+            Ok(capability) => {
+                eprintln!("viper-core: approved client {target} ({capability:?})");
+                Response::Ok
+            }
+            Err(e) => error(ErrorCode::NotFound, e.to_string()),
+        }
+    }
+
+    fn revoke_client(&mut self, caller: &str, target: &str) -> Response {
+        if !self.pairing_admin_authorized(caller) {
+            return error(
+                ErrorCode::Forbidden,
+                "client revocation requires an approved full client \
+                 (or the first-run bootstrap, before any client is approved)",
+            );
+        }
+        match self.clients.revoke(target) {
+            Ok(true) => {
+                eprintln!("viper-core: revoked client {target}");
+                Response::Ok
+            }
+            // Revoking an unknown fingerprint is a no-op success: the goal
+            // state (fingerprint absent) already holds.
+            Ok(false) => Response::Ok,
+            Err(e) => error(ErrorCode::Internal, e.to_string()),
+        }
+    }
+
+    fn audit(&mut self, client: &str, reference: &str, result: &str) {
+        if let Err(e) = self.audit.log(client, reference, result) {
+            // Audit failures never interrupt secret serving (iron rule 2
+            // spirit); they are loud in the core's log instead.
+            eprintln!("viper-core: audit write failed: {e}");
+        }
+    }
+
+    /// Enumerate plaintext metadata (`full` capability only). Readable
+    /// while locked (DESIGN.md §7.4: metadata stays readable).
+    fn list(&self) -> Response {
+        let vault = match &self.runtime {
+            Runtime::Locked(vault) => vault,
+            Runtime::Unlocked(u) => &u.vault,
+            Runtime::NoVault => {
+                return error(ErrorCode::NoVault, "no vault exists; create one first")
+            }
+            Runtime::Corrupt(m) => {
+                return error(
+                    ErrorCode::Corrupt,
+                    format!("vault is in the read-only error state: {m}"),
+                )
+            }
+        };
+        Response::List {
+            bookmarks: vault
+                .bookmarks
+                .iter()
+                .map(|b| ListBookmark {
+                    bookmark_id: b.id.clone(),
+                    title: b.title.clone(),
+                    records: b.records.iter().map(|r| r.name().to_string()).collect(),
+                })
+                .collect(),
         }
     }
 
@@ -384,33 +591,61 @@ fn error(code: ErrorCode, message: impl Into<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::{AuditEntry, AUDIT_FILE};
+    use viper_vault::channel::Identity;
     use viper_vault::disk::VaultStore;
 
-    fn core_with_tmp() -> (Core, tempfile::TempDir) {
+    /// A booted core plus a client approved as `full`: the client holds
+    /// the shim's dedicated identity (its key file sits in the data dir),
+    /// so the capability derivation binds `full` (ADR-0003). Approval
+    /// itself goes through the out-of-band bootstrap (`ApproveClient`
+    /// while zero clients are approved).
+    fn core_with_full_client() -> (Core, tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
+        let shim = Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let fp = shim.fingerprint();
         let store = VaultStore::open(dir.path()).unwrap();
-        (Core::boot(store, KdfParams::for_testing()), dir)
+        let mut core = Core::boot(store, KdfParams::for_testing());
+        core.register_client(&fp, "test shim");
+        assert_eq!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: fp.clone()
+                },
+                &fp
+            ),
+            Response::Ok,
+            "bootstrap approval"
+        );
+        (core, dir, fp)
     }
 
-    fn put(core: &mut Core, title: &str, name: &str, content: &str) -> Response {
-        core.handle(&Request::PutSecret {
-            bookmark_title: title.into(),
-            record_name: name.into(),
-            content: content.into(),
-        })
+    fn put(core: &mut Core, fp: &str, title: &str, name: &str, content: &str) -> Response {
+        core.handle(
+            &Request::PutSecret {
+                bookmark_title: title.into(),
+                record_name: name.into(),
+                content: content.into(),
+            },
+            fp,
+        )
     }
 
-    fn get(core: &mut Core, reference: &str) -> Response {
-        core.handle(&Request::Get {
-            reference: reference.into(),
-        })
+    fn get(core: &mut Core, fp: &str, reference: &str) -> Response {
+        core.handle(
+            &Request::Get {
+                reference: reference.into(),
+            },
+            fp,
+        )
     }
 
     #[test]
     fn full_lifecycle_create_put_get_lock_unlock() {
-        let (mut core, _dir) = core_with_tmp();
+        let (mut core, _dir, fp) = core_with_full_client();
         assert_eq!(
-            core.handle(&Request::Status),
+            core.handle(&Request::Status, &fp),
             Response::Status {
                 state: VaultState::NoVault
             }
@@ -418,20 +653,24 @@ mod tests {
 
         // Create sets the master password and starts unlocked.
         assert_eq!(
-            core.handle(&Request::Create {
-                master_password: "pw".into()
-            }),
+            core.handle(
+                &Request::Create {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
             Response::Ok
         );
         assert_eq!(core.state(), VaultState::Unlocked);
 
-        let Response::PutSecret { reference } = put(&mut core, "email", "api-key", "s3cr3t") else {
+        let Response::PutSecret { reference } = put(&mut core, &fp, "email", "api-key", "s3cr3t")
+        else {
             panic!("put failed")
         };
         // 条目引用: <bookmark-id>/<record-name>.
         assert!(reference.ends_with("/api-key"));
         assert_eq!(
-            get(&mut core, &reference),
+            get(&mut core, &fp, &reference),
             Response::Secret {
                 reference: reference.clone(),
                 content: "s3cr3t".into()
@@ -440,9 +679,9 @@ mod tests {
 
         // Lock rejects the same fetch with a clear code; the vault file is
         // untouched (still parseable).
-        assert_eq!(core.handle(&Request::Lock), Response::Ok);
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
         assert!(matches!(
-            get(&mut core, &reference),
+            get(&mut core, &fp, &reference),
             Response::Error {
                 code: ErrorCode::Locked,
                 ..
@@ -451,36 +690,283 @@ mod tests {
 
         // Wrong password is a clear rejection; right password restores.
         assert!(matches!(
-            core.handle(&Request::Unlock {
-                master_password: "nope".into()
-            }),
+            core.handle(
+                &Request::Unlock {
+                    master_password: "nope".into()
+                },
+                &fp
+            ),
             Response::Error {
                 code: ErrorCode::WrongPassword,
                 ..
             }
         ));
         assert_eq!(
-            core.handle(&Request::Unlock {
-                master_password: "pw".into()
-            }),
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
             Response::Ok
         );
         assert!(matches!(
-            get(&mut core, &reference),
+            get(&mut core, &fp, &reference),
             Response::Secret { .. }
         ));
     }
 
     #[test]
-    fn create_twice_is_rejected() {
-        let (mut core, _dir) = core_with_tmp();
+    fn pending_client_gets_nothing_until_approved() {
+        let (mut core, _dir, _fp) = core_with_full_client();
+        // A fresh fingerprint is unknown (and, once registered, pending):
+        // it gets NOTHING — not even Status.
+        for request in [
+            Request::Status,
+            Request::Create {
+                master_password: "pw".into(),
+            },
+            Request::Lock,
+            Request::List,
+            Request::Get {
+                reference: "x/y".into(),
+            },
+        ] {
+            assert!(
+                matches!(
+                    core.handle(&request, "unpaired-fp"),
+                    Response::Error {
+                        code: ErrorCode::Pending,
+                        ..
+                    }
+                ),
+                "{request:?} must be refused for a pending client"
+            );
+        }
+    }
+
+    #[test]
+    fn non_shim_client_approves_as_get_exposed() {
+        let (mut core, _dir, fp) = core_with_full_client();
         core.handle(&Request::Create {
             master_password: "pw".into(),
-        });
+        }, &fp);
+        let Response::PutSecret { reference } = put(&mut core, &fp, "b", "n", "value") else {
+            panic!("put failed")
+        };
+
+        // Register + approve a plain cli client (via the full client):
+        // capability derivation binds get-exposed.
+        let cli = "cli-fingerprint";
+        core.register_client(cli, "some cli");
+        assert_eq!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: cli.into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+
+        // get by 条目引用 works…
+        assert_eq!(
+            get(&mut core, cli, &reference),
+            Response::Secret {
+                reference: reference.clone(),
+                content: "value".into()
+            }
+        );
+        // …but nothing else: no list, no management (spec story 21).
+        for request in [
+            Request::List,
+            Request::PutSecret {
+                bookmark_title: "x".into(),
+                record_name: "y".into(),
+                content: "z".into(),
+            },
+            Request::Create {
+                master_password: "pw".into(),
+            },
+            Request::Lock,
+            Request::Unlock {
+                master_password: "pw".into(),
+            },
+        ] {
+            assert!(
+                matches!(
+                    core.handle(&request, cli),
+                    Response::Error {
+                        code: ErrorCode::Forbidden,
+                        ..
+                    }
+                ),
+                "{request:?} must be forbidden for a get-exposed client"
+            );
+        }
+        // Status stays allowed for any approved client.
+        assert!(matches!(
+            core.handle(&Request::Status, cli),
+            Response::Status { .. }
+        ));
+    }
+
+    #[test]
+    fn approve_requires_bootstrap_or_full_caller() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        // Bootstrap is closed (one approved client exists): a get-exposed
+        // or pending caller cannot approve.
+        core.register_client("cli-fp", "cli");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: "cli-fp".into(),
+            },
+            &fp,
+        );
+        assert!(matches!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: "fp".into()
+                },
+                "cli-fp"
+            ),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        assert!(matches!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: "fp".into()
+                },
+                "stranger"
+            ),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        // Approving an unknown fingerprint is not-found.
+        assert!(matches!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: "ghost".into()
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn revoke_takes_effect_immediately() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::PutSecret { reference } = put(&mut core, &fp, "b", "n", "v") else {
+            panic!("put failed")
+        };
+        let cli = "cli-fingerprint";
+        core.register_client(cli, "cli");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: cli.into(),
+            },
+            &fp,
+        );
+        assert!(matches!(get(&mut core, cli, &reference), Response::Secret { .. }));
+
+        assert_eq!(
+            core.handle(
+                &Request::RevokeClient {
+                    fingerprint: cli.into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        // Effective immediately: the next request finds no record.
+        assert!(matches!(
+            get(&mut core, cli, &reference),
+            Response::Error {
+                code: ErrorCode::Pending,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn every_secret_read_is_audited_including_denials() {
+        let (mut core, dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::PutSecret { reference } = put(&mut core, &fp, "b", "n", "v") else {
+            panic!("put failed")
+        };
+        // One successful read, one not-found, one pending denial.
+        get(&mut core, &fp, &reference);
+        get(&mut core, &fp, "00000000-0000-4000-8000-000000000000/nope");
+        get(&mut core, "unpaired-fp", &reference);
+
+        let text = std::fs::read_to_string(dir.path().join(AUDIT_FILE)).unwrap();
+        let entries: Vec<AuditEntry> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].client, fp);
+        assert_eq!(entries[0].reference, reference);
+        assert_eq!(entries[0].result, "ok");
+        assert!(entries[0].time > 0);
+        assert_eq!(entries[1].result, "not-found");
+        assert_eq!(entries[2].client, "unpaired-fp");
+        assert_eq!(entries[2].result, "pending");
+    }
+
+    #[test]
+    fn corrupt_clients_json_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("clients.json"), "{ not json").unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let mut core = Core::boot(store, KdfParams::for_testing());
+        // Fail closed: nothing is served, nothing is silently reset.
+        for request in [
+            Request::Status,
+            Request::ApproveClient {
+                fingerprint: "x".into(),
+            },
+        ] {
+            assert!(matches!(
+                core.handle(&request, "anyone"),
+                Response::Error {
+                    code: ErrorCode::Corrupt,
+                    ..
+                }
+            ));
+        }
+        // The corrupt file is left untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("clients.json")).unwrap(),
+            "{ not json"
+        );
+    }
+
+    #[test]
+    fn create_twice_is_rejected() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
         assert!(matches!(
             core.handle(&Request::Create {
                 master_password: "pw".into()
-            }),
+            }, &fp),
             Response::Error {
                 code: ErrorCode::VaultExists,
                 ..
@@ -490,9 +976,9 @@ mod tests {
 
     #[test]
     fn get_before_create_reports_no_vault() {
-        let (mut core, _dir) = core_with_tmp();
+        let (mut core, _dir, fp) = core_with_full_client();
         assert!(matches!(
-            get(&mut core, "x/y"),
+            get(&mut core, &fp, "x/y"),
             Response::Error {
                 code: ErrorCode::NoVault,
                 ..
@@ -502,16 +988,16 @@ mod tests {
 
     #[test]
     fn duplicate_record_name_is_rejected() {
-        let (mut core, _dir) = core_with_tmp();
+        let (mut core, _dir, fp) = core_with_full_client();
         core.handle(&Request::Create {
             master_password: "pw".into(),
-        });
+        }, &fp);
         assert!(matches!(
-            put(&mut core, "b", "n", "v1"),
+            put(&mut core, &fp, "b", "n", "v1"),
             Response::PutSecret { .. }
         ));
         assert!(matches!(
-            put(&mut core, "b", "n", "v2"),
+            put(&mut core, &fp, "b", "n", "v2"),
             Response::Error {
                 code: ErrorCode::Duplicate,
                 ..
@@ -521,12 +1007,12 @@ mod tests {
 
     #[test]
     fn unknown_reference_is_not_found() {
-        let (mut core, _dir) = core_with_tmp();
+        let (mut core, _dir, fp) = core_with_full_client();
         core.handle(&Request::Create {
             master_password: "pw".into(),
-        });
+        }, &fp);
         assert!(matches!(
-            get(&mut core, "00000000-0000-4000-8000-000000000000/nope"),
+            get(&mut core, &fp, "00000000-0000-4000-8000-000000000000/nope"),
             Response::Error {
                 code: ErrorCode::NotFound,
                 ..
@@ -538,21 +1024,28 @@ mod tests {
     fn boot_with_corrupt_vault_is_read_only_error_state() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("vault.json"), "<<<<<<< HEAD\ngarbage").unwrap();
+        let shim = Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let fp = shim.fingerprint();
         let store = VaultStore::open(dir.path()).unwrap();
         let mut core = Core::boot(store, KdfParams::for_testing());
+        core.register_client(&fp, "shim");
+        core.handle(&Request::ApproveClient {
+            fingerprint: fp.clone(),
+        }, &fp);
         assert_eq!(core.state(), VaultState::Corrupt);
         // Iron rule 1: writes are refused and the bad file is untouched.
         assert!(matches!(
             core.handle(&Request::Create {
                 master_password: "pw".into()
-            }),
+            }, &fp),
             Response::Error {
                 code: ErrorCode::Corrupt,
                 ..
             }
         ));
         assert!(matches!(
-            get(&mut core, "x/y"),
+            get(&mut core, &fp, "x/y"),
             Response::Error {
                 code: ErrorCode::Corrupt,
                 ..
@@ -567,31 +1060,39 @@ mod tests {
     #[test]
     fn reboot_recovers_persisted_vault_locked() {
         let dir = tempfile::tempdir().unwrap();
+        let shim = Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let fp = shim.fingerprint();
         let reference;
         {
             let store = VaultStore::open(dir.path()).unwrap();
             let mut core = Core::boot(store, KdfParams::for_testing());
+            core.register_client(&fp, "shim");
+            core.handle(&Request::ApproveClient {
+                fingerprint: fp.clone(),
+            }, &fp);
             core.handle(&Request::Create {
                 master_password: "pw".into(),
-            });
-            let Response::PutSecret { reference: r } = put(&mut core, "b", "n", "secret-value")
+            }, &fp);
+            let Response::PutSecret { reference: r } = put(&mut core, &fp, "b", "n", "secret-value")
             else {
                 panic!("put failed")
             };
             reference = r;
         }
-        // Second boot (same dir): vault loads locked; unlock + get work.
+        // Second boot (same dir): vault loads locked; pairing survived the
+        // restart (clients.json); unlock + get work.
         let store = VaultStore::open(dir.path()).unwrap();
         let mut core = Core::boot(store, KdfParams::for_testing());
         assert_eq!(core.state(), VaultState::Locked);
         assert_eq!(
             core.handle(&Request::Unlock {
                 master_password: "pw".into()
-            }),
+            }, &fp),
             Response::Ok
         );
         assert!(matches!(
-            get(&mut core, &reference),
+            get(&mut core, &fp, &reference),
             Response::Secret { content, .. } if content == "secret-value"
         ));
     }

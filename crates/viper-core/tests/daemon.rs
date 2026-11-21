@@ -1,9 +1,9 @@
 //! Seam 2 (spec §Testing Decisions): the wire protocol against a real
 //! spawned `viper-core` daemon on a temp socket.
 //!
-//! No pairing yet (ticket 03): every local client is temporarily trusted;
-//! what IS enforced here is the channel handshake, the peercred pid check,
-//! and the lock semantics.
+//! Enforced here: the channel handshake, the peercred pid check, pairing
+//! registration basics (ticket 03), and the lock semantics. The full
+//! pairing/capability/audit lifecycle lives in `tests/pairing.rs`.
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -66,6 +66,29 @@ impl CoreHandle {
     fn call(&self, identity: &Identity, request: &Request) -> Response {
         viper_core::daemon::call(&self.socket, identity, request).expect("call")
     }
+
+    /// An identity holding the shim's dedicated key file (ADR-0003): the
+    /// capability derivation binds it `full`. The identity connects once
+    /// (registering pending) and approves itself through the out-of-band
+    /// first-run bootstrap (`ApproveClient` while zero clients are
+    /// approved — exactly what `viper-cli pairing approve` does on a
+    /// fresh deployment).
+    fn approved_shim(&self) -> Identity {
+        let shim = Identity::generate();
+        shim.save(&self.data_dir.join("viper/shim.identity")).unwrap();
+        let fp = shim.fingerprint();
+        assert_eq!(
+            self.call(
+                &shim,
+                &Request::ApproveClient {
+                    fingerprint: fp.clone()
+                }
+            ),
+            Response::Ok,
+            "bootstrap approval of the shim identity"
+        );
+        shim
+    }
 }
 
 impl Drop for CoreHandle {
@@ -101,7 +124,8 @@ fn get(core: &CoreHandle, id: &Identity, reference: &str) -> Response {
 #[test]
 fn full_lifecycle_over_the_wire() {
     let core = CoreHandle::spawn();
-    let alice = Identity::generate();
+    // The management client: shim identity, approved out-of-band.
+    let alice = core.approved_shim();
 
     // First run: no vault, awaiting creation (DESIGN.md §3 首跑序列).
     assert_eq!(
@@ -145,12 +169,15 @@ fn full_lifecycle_over_the_wire() {
         }
     );
 
-    // A second local client (different identity) is temporarily trusted
-    // until pairing lands (ticket 03).
+    // A second local client (different identity) is pending and gets
+    // NOTHING until out-of-band approval (ticket 03).
     let bob = Identity::generate();
     assert!(matches!(
         get(&core, &bob, &reference),
-        Response::Secret { .. }
+        Response::Error {
+            code: ErrorCode::Pending,
+            ..
+        }
     ));
 
     // Lock: the same request is now rejected with a clear code (queueing
@@ -213,7 +240,7 @@ fn peer_lying_about_its_pid_is_rejected() {
     // The kernel reports our real pid via SO_PEERCRED; claiming a different
     // one in $peer.hello must get the connection dropped.
     let fake_pid = std::process::id().wrapping_add(1);
-    let mut session = channel::client_handshake(&mut stream, &identity, fake_pid)
+    let mut session = channel::client_handshake(&mut stream, &identity, fake_pid, "liar")
         .expect("handshake itself completes; rejection follows");
     let plaintext = serde_json::to_vec(&Request::Status).unwrap();
     let packet = session.seal(&plaintext).unwrap();
@@ -234,7 +261,7 @@ fn corrupt_vault_at_startup_is_read_only_error_state() {
     )
     .unwrap();
     let core = CoreHandle::spawn_in(tmp);
-    let alice = Identity::generate();
+    let alice = core.approved_shim();
 
     assert_eq!(
         core.call(&alice, &Request::Status),
@@ -266,7 +293,11 @@ fn vault_survives_core_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let runtime_dir = tmp.path().join("run");
+    // The shim identity key file persists in the data dir across restarts;
+    // the approved pairing (clients.json) must survive too.
     let alice = Identity::generate();
+    std::fs::create_dir_all(data_dir.join("viper")).unwrap();
+    alice.save(&data_dir.join("viper/shim.identity")).unwrap();
 
     let reference = {
         let mut child = Command::new(env!("CARGO_BIN_EXE_viper-core"))
@@ -280,6 +311,13 @@ fn vault_survives_core_restart() {
         let socket = runtime_dir.join("viper/core.sock");
         wait_for_core(&socket);
         let call = |req: &Request| viper_core::daemon::call(&socket, &alice, req).unwrap();
+        assert_eq!(
+            call(&Request::ApproveClient {
+                fingerprint: alice.fingerprint(),
+            }),
+            Response::Ok,
+            "bootstrap approval"
+        );
         call(&Request::Create {
             master_password: "pw".into(),
         });
@@ -295,7 +333,8 @@ fn vault_survives_core_restart() {
         reference
     };
 
-    // Second boot: the vault loads locked; unlock + get recover the secret.
+    // Second boot: the vault loads locked; the client is still approved
+    // (no re-pairing needed); unlock + get recover the secret.
     let socket = runtime_dir.join("viper/core.sock");
     std::fs::remove_file(&socket).ok(); // stale socket from the killed core
     let mut child = Command::new(env!("CARGO_BIN_EXE_viper-core"))

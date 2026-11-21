@@ -36,13 +36,16 @@ pub struct Packet {
 pub enum HandshakeFrame {
     /// First frame on every connection: client self-reports its pid (core
     /// verifies it against the kernel-peercred pid), its long-term X25519
-    /// identity pubkey (base64; fingerprint basis for pairing), and an
-    /// ephemeral X25519 session pubkey (base64).
+    /// identity pubkey (base64; fingerprint basis for pairing), a
+    /// user-given display name (stored in `clients.json` at pairing
+    /// registration), and an ephemeral X25519 session pubkey (base64).
     #[serde(rename = "$peer.hello")]
     PeerHello {
         pid: u32,
         identity: String,
         ephemeral: String,
+        #[serde(default)]
+        name: String,
     },
     /// Core reply: its own ephemeral X25519 session pubkey (base64).
     #[serde(rename = "$peer.welcome")]
@@ -72,6 +75,22 @@ pub enum Request {
     },
     /// Fetch a record by 条目引用 (`<bookmark-id>/<record-name>`).
     Get { reference: String },
+    /// Enumerate the vault's plaintext metadata (bookmark ids, titles,
+    /// record names). `full` capability only — the capability matrix
+    /// (ADR-0003) exists precisely to keep `get-exposed` clients from
+    /// enumerating (spec story 21).
+    List,
+    /// Out-of-band pairing approval (DESIGN.md §3): approve a registered
+    /// fingerprint. Privileged local management request — accepted only
+    /// from an approved `full` client, or from any local client while no
+    /// client is approved yet (first-run bootstrap, when the user runs
+    /// `viper-cli pairing approve` before anything is paired). The bound
+    /// capability is derived by the core (shim identity → `full`,
+    /// anything else → `get-exposed`), never claimed by the caller.
+    ApproveClient { fingerprint: String },
+    /// Revoke a client: delete its fingerprint from `clients.json`,
+    /// effective immediately. Same privilege rule as [`Request::ApproveClient`].
+    RevokeClient { fingerprint: String },
 }
 
 /// Core → client responses (encrypted).
@@ -86,8 +105,20 @@ pub enum Response {
     PutSecret { reference: String },
     /// `get` succeeded; the decrypted content.
     Secret { reference: String, content: String },
+    /// `list` succeeded; the vault's plaintext metadata (`full` only).
+    List { bookmarks: Vec<ListBookmark> },
     /// The request was rejected or failed.
     Error { code: ErrorCode, message: String },
+}
+
+/// One bookmark in a [`Response::List`]: plaintext metadata only
+/// (DESIGN.md §5 — titles and record names are deliberately plaintext).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ListBookmark {
+    pub bookmark_id: String,
+    pub title: String,
+    /// Record names (the 条目引用 is `<bookmark_id>/<record name>`).
+    pub records: Vec<String>,
 }
 
 /// Runtime vault state, as reported by [`Response::Status`].
@@ -134,6 +165,36 @@ pub enum ErrorCode {
     DiskWrite,
     /// Anything else.
     Internal,
+    /// The client's fingerprint is registered but not yet approved
+    /// (pairing pending, DESIGN.md §3): it gets NOTHING until the
+    /// out-of-band `pairing approve`.
+    Pending,
+    /// The client is approved but its capability does not cover this
+    /// request (capability matrix, ADR-0003: e.g. a `get-exposed` client
+    /// attempting `list` or a management operation).
+    Forbidden,
+}
+
+impl ErrorCode {
+    /// Stable kebab-case token (also used as the audit-log result for
+    /// denials).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ErrorCode::Locked => "locked",
+            ErrorCode::NoVault => "no-vault",
+            ErrorCode::VaultExists => "vault-exists",
+            ErrorCode::AlreadyUnlocked => "already-unlocked",
+            ErrorCode::WrongPassword => "wrong-password",
+            ErrorCode::NotFound => "not-found",
+            ErrorCode::Duplicate => "duplicate",
+            ErrorCode::InvalidRequest => "invalid-request",
+            ErrorCode::Corrupt => "corrupt",
+            ErrorCode::DiskWrite => "disk-write",
+            ErrorCode::Internal => "internal",
+            ErrorCode::Pending => "pending",
+            ErrorCode::Forbidden => "forbidden",
+        }
+    }
 }
 
 /// 条目引用 (GLOSSARY): `<bookmark-id>/<record-name>`. The bookmark id is a
@@ -223,9 +284,11 @@ mod tests {
             pid: 42,
             identity: "aWQ=".into(),
             ephemeral: "ZXBo".into(),
+            name: "alice's cli".into(),
         })
         .unwrap();
         assert_eq!(json["type"], "$peer.hello");
         assert_eq!(json["pid"], 42);
+        assert_eq!(json["name"], "alice's cli");
     }
 }
