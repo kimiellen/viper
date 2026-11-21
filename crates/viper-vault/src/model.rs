@@ -383,17 +383,21 @@ pub enum ExposureMode {
     Allow,
 }
 
-/// A top-level tag (referenced from bookmarks by id).
+/// A top-level tag (referenced from bookmarks by id). `color` is a short
+/// named color carried over from vipper (DESIGN.md §10 migration source).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
     pub id: String,
     pub name: String,
+    pub color: String,
 }
 
-/// A top-level linked info (referenced from bookmarks by id).
+/// A top-level linked info (referenced from bookmarks by id). `value` is
+/// free-form (a backup email, a note, a URL) and stays plaintext
+/// (DESIGN.md §5 encrypts only password/secret-content/privateKey).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedInfo {
     pub id: String,
     pub name: String,
-    pub url: String,
+    pub value: String,
 }
