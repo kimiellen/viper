@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+# DESIGN.md §11.2 monorepo layout. Later tickets add viper-core, viper-cli,
+# vipper2viper under crates/; the glob picks them up automatically.
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
