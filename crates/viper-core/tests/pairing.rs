@@ -230,7 +230,12 @@ fn pairing_capability_audit_lifecycle() {
     };
     assert_eq!(bookmarks.len(), 1);
     assert_eq!(bookmarks[0].title, "work email");
-    assert_eq!(bookmarks[0].records, ["api-key"]);
+    assert_eq!(bookmarks[0].records.len(), 1);
+    assert_eq!(bookmarks[0].records[0].name, "api-key");
+    assert_eq!(
+        bookmarks[0].records[0].template,
+        viper_vault::wire::RecordTemplate::Secret
+    );
     assert_eq!(
         format!("{}/api-key", bookmarks[0].bookmark_id),
         reference,

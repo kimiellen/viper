@@ -1,4 +1,20 @@
-import type { ListBookmark, Request, Response } from './protocol';
+import type {
+  BookmarkStatus,
+  ListBookmark,
+  RecordInput,
+  Request,
+  Response,
+  SocketExposure,
+} from './protocol';
+
+/** A bookmark draft as the management page edits it. */
+export interface BookmarkDraft {
+  title: string;
+  remarks: string;
+  tags: Array<{ id?: string; name: string; color?: string }>;
+  linkedInfos: Array<{ id?: string; name: string; value?: string }>;
+  urls: Array<{ url: string; match: 'host' | 'exact' | 'prefix' }>;
+}
 
 /**
  * The message-level seam between the extension and the core (spec
@@ -22,6 +38,11 @@ export class ViperClient {
 
   status(): Promise<Response> {
     return this.channel.call({ op: 'status' });
+  }
+
+  /** Generic passthrough for ops with no dedicated wrapper yet. */
+  call(request: Request): Promise<Response> {
+    return this.channel.call(request);
   }
 
   /** First-run: create the vault with a new master password. */
@@ -55,6 +76,68 @@ export class ViperClient {
   /** Plaintext metadata; readable while locked (DESIGN.md §7.4). */
   list(): Promise<Response> {
     return this.channel.call({ op: 'list' });
+  }
+
+  // ── Bookmark CRUD (spec stories 11–13; ticket 06). All writes require
+  // an unlocked vault; the core enforces uniqueness and persists. ────────
+
+  createBookmark(draft: BookmarkDraft): Promise<Response> {
+    return this.channel.call({
+      op: 'create-bookmark',
+      title: draft.title,
+      remarks: draft.remarks,
+      tags: draft.tags,
+      linked_infos: draft.linkedInfos,
+      urls: draft.urls,
+    });
+  }
+
+  updateBookmark(bookmarkId: string, draft: BookmarkDraft): Promise<Response> {
+    return this.channel.call({
+      op: 'update-bookmark',
+      bookmark_id: bookmarkId,
+      title: draft.title,
+      remarks: draft.remarks,
+      tags: draft.tags,
+      linked_infos: draft.linkedInfos,
+      urls: draft.urls,
+    });
+  }
+
+  /** Archive / unarchive; the title stays reserved while archived. */
+  setBookmarkStatus(bookmarkId: string, status: BookmarkStatus): Promise<Response> {
+    return this.channel.call({ op: 'set-bookmark-status', bookmark_id: bookmarkId, status });
+  }
+
+  /** Physical deletion (no tombstones, ADR-0002). */
+  deleteBookmark(bookmarkId: string): Promise<Response> {
+    return this.channel.call({ op: 'delete-bookmark', bookmark_id: bookmarkId });
+  }
+
+  createRecord(bookmarkId: string, record: RecordInput): Promise<Response> {
+    return this.channel.call({ op: 'create-record', bookmark_id: bookmarkId, record });
+  }
+
+  updateRecord(bookmarkId: string, name: string, record: RecordInput): Promise<Response> {
+    return this.channel.call({ op: 'update-record', bookmark_id: bookmarkId, name, record });
+  }
+
+  deleteRecord(bookmarkId: string, name: string): Promise<Response> {
+    return this.channel.call({ op: 'delete-record', bookmark_id: bookmarkId, name });
+  }
+
+  /** 三态开关 (spec story 15): ⛔ / 🔔 / ✅ per client whitelist. */
+  setSocketExposure(
+    bookmarkId: string,
+    name: string,
+    exposure: SocketExposure,
+  ): Promise<Response> {
+    return this.channel.call({
+      op: 'set-socket-exposure',
+      bookmark_id: bookmarkId,
+      name,
+      exposure,
+    });
   }
 }
 

@@ -5,8 +5,14 @@
 
 use viper_vault::crypto::{decrypt_field, encrypt_field, KdfParams, VaultKey};
 use viper_vault::disk::VaultStore;
-use viper_vault::model::{Bookmark, Vault, VaultRecord};
-use viper_vault::wire::{EntryRef, ErrorCode, ListBookmark, Request, Response, VaultState};
+use viper_vault::model::{
+    Bookmark, BookmarkStatus, ExposureMode, LinkedInfo, SocketExposure, Tag, UrlRule, Vault,
+    VaultRecord,
+};
+use viper_vault::wire::{
+    EntryRef, ErrorCode, ListBookmark, ListRecord, LinkedInfoInput, RecordInput, RecordTemplate,
+    Request, Response, TagInput, VaultState,
+};
 use zeroize::Zeroizing;
 
 use crate::audit::AuditLog;
@@ -289,6 +295,40 @@ impl Core {
                 response
             }
             Request::List => self.list(),
+            Request::CreateBookmark {
+                title,
+                remarks,
+                tags,
+                linked_infos,
+                urls,
+            } => self.create_bookmark(title, remarks, tags, linked_infos, urls),
+            Request::UpdateBookmark {
+                bookmark_id,
+                title,
+                remarks,
+                tags,
+                linked_infos,
+                urls,
+            } => self.update_bookmark(bookmark_id, title, remarks, tags, linked_infos, urls),
+            Request::SetBookmarkStatus {
+                bookmark_id,
+                status,
+            } => self.set_bookmark_status(bookmark_id, *status),
+            Request::DeleteBookmark { bookmark_id } => self.delete_bookmark(bookmark_id),
+            Request::CreateRecord { bookmark_id, record } => {
+                self.create_record(bookmark_id, record)
+            }
+            Request::UpdateRecord {
+                bookmark_id,
+                name,
+                record,
+            } => self.update_record(bookmark_id, name, record),
+            Request::DeleteRecord { bookmark_id, name } => self.delete_record(bookmark_id, name),
+            Request::SetSocketExposure {
+                bookmark_id,
+                name,
+                exposure,
+            } => self.set_socket_exposure(bookmark_id, name, exposure),
             Request::ApproveClient { .. } | Request::RevokeClient { .. } => {
                 unreachable!("handled above")
             }
@@ -363,7 +403,8 @@ impl Core {
     }
 
     /// Enumerate plaintext metadata (`full` capability only). Readable
-    /// while locked (DESIGN.md §7.4: metadata stays readable).
+    /// while locked (DESIGN.md §7.4: titles/URLs/tags/remarks stay
+    /// listable/searchable; ciphertext fields never appear here).
     fn list(&self) -> Response {
         let vault = match &self.runtime {
             Runtime::Locked(vault) => vault,
@@ -382,12 +423,394 @@ impl Core {
             bookmarks: vault
                 .bookmarks
                 .iter()
-                .map(|b| ListBookmark {
-                    bookmark_id: b.id.clone(),
-                    title: b.title.clone(),
-                    records: b.records.iter().map(|r| r.name().to_string()).collect(),
-                })
+                .map(|b| list_bookmark(vault, b))
                 .collect(),
+        }
+    }
+
+    /// The mutable runtime or a refusal response: every write requires an
+    /// unlocked vault (locked vaults serve plaintext metadata only, §7.4).
+    fn unlocked_mut(&mut self) -> Result<&mut Unlocked, Response> {
+        match &mut self.runtime {
+            Runtime::Unlocked(u) => Ok(u),
+            Runtime::Locked(_) => Err(error(ErrorCode::Locked, "vault is locked; unlock first")),
+            Runtime::NoVault => {
+                Err(error(ErrorCode::NoVault, "no vault exists; create one first"))
+            }
+            Runtime::Corrupt(m) => Err(error(
+                ErrorCode::Corrupt,
+                format!("vault is in the read-only error state: {m}"),
+            )),
+        }
+    }
+
+    /// Write-through (DESIGN.md §6.2): flush the in-memory model to disk.
+    /// Iron rule 2: a failed write keeps the in-memory change; the core
+    /// keeps serving, reports the error, and retries (see flush_if_dirty).
+    /// Returns the error response to surface, or None on success.
+    fn write_through(&mut self) -> Option<Response> {
+        let vault = match &self.runtime {
+            Runtime::Unlocked(u) => &u.vault,
+            Runtime::Locked(vault) => vault,
+            Runtime::NoVault | Runtime::Corrupt(_) => return None,
+        };
+        match self.store.store(vault) {
+            Ok(()) => {
+                self.dirty = false;
+                None
+            }
+            Err(e) => {
+                self.dirty = true;
+                Some(error(
+                    ErrorCode::DiskWrite,
+                    format!(
+                        "change is in memory but the disk write failed: {e}; \
+                         core keeps serving from memory and retries"
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// Resolve tag inputs into global `tags` entries (creating missing ids)
+    /// and return the ids to reference from the bookmark.
+    fn resolve_tags(vault: &mut Vault, inputs: &[TagInput]) -> Vec<String> {
+        let mut ids = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let id = input.id.clone().unwrap_or_else(viper_vault::model::new_uuid);
+            match vault.tags.iter_mut().find(|t| t.id == id) {
+                Some(t) => {
+                    t.name = input.name.clone();
+                    t.color = input.color.clone();
+                }
+                None => vault.tags.push(Tag {
+                    id: id.clone(),
+                    name: input.name.clone(),
+                    color: input.color.clone(),
+                }),
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// As [`Self::resolve_tags`] for linked infos.
+    fn resolve_linked_infos(vault: &mut Vault, inputs: &[LinkedInfoInput]) -> Vec<String> {
+        let mut ids = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let id = input.id.clone().unwrap_or_else(viper_vault::model::new_uuid);
+            match vault.linked_infos.iter_mut().find(|l| l.id == id) {
+                Some(l) => {
+                    l.name = input.name.clone();
+                    l.value = input.value.clone();
+                }
+                None => vault.linked_infos.push(LinkedInfo {
+                    id: id.clone(),
+                    name: input.name.clone(),
+                    value: input.value.clone(),
+                }),
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    fn create_bookmark(
+        &mut self,
+        title: &str,
+        remarks: &str,
+        tags: &[TagInput],
+        linked_infos: &[LinkedInfoInput],
+        urls: &[UrlRule],
+    ) -> Response {
+        if title.is_empty() {
+            return error(ErrorCode::InvalidRequest, "bookmark title must be non-empty");
+        }
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let now = now_ms();
+        let vault = &mut unlocked.vault;
+        let mut bookmark = Bookmark::new(viper_vault::model::new_uuid(), title.to_string(), now);
+        bookmark.remarks = remarks.to_string();
+        bookmark.tags = Self::resolve_tags(vault, tags);
+        bookmark.linked_infos = Self::resolve_linked_infos(vault, linked_infos);
+        bookmark.urls = urls.to_vec();
+        let bookmark_id = bookmark.id.clone();
+        // Global title uniqueness (active + archived, DESIGN.md §4).
+        if let Err(e) = vault.add_bookmark(bookmark) {
+            return error(ErrorCode::Duplicate, e.to_string());
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::BookmarkCreated { bookmark_id },
+        }
+    }
+
+    fn update_bookmark(
+        &mut self,
+        bookmark_id: &str,
+        title: &str,
+        remarks: &str,
+        tags: &[TagInput],
+        linked_infos: &[LinkedInfoInput],
+        urls: &[UrlRule],
+    ) -> Response {
+        if title.is_empty() {
+            return error(ErrorCode::InvalidRequest, "bookmark title must be non-empty");
+        }
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let vault = &mut unlocked.vault;
+        // Global title uniqueness, excluding the bookmark being renamed.
+        if vault
+            .bookmarks
+            .iter()
+            .any(|b| b.title == title && b.id != bookmark_id)
+        {
+            return error(
+                ErrorCode::Duplicate,
+                format!("bookmark title {title:?} already exists"),
+            );
+        }
+        let tag_ids = Self::resolve_tags(vault, tags);
+        let info_ids = Self::resolve_linked_infos(vault, linked_infos);
+        let Some(bookmark) = vault.bookmarks.iter_mut().find(|b| b.id == bookmark_id) else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        bookmark.title = title.to_string();
+        bookmark.remarks = remarks.to_string();
+        bookmark.tags = tag_ids;
+        bookmark.linked_infos = info_ids;
+        bookmark.urls = urls.to_vec();
+        bookmark.updated_at = now_ms();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    fn set_bookmark_status(&mut self, bookmark_id: &str, status: BookmarkStatus) -> Response {
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        bookmark.status = status;
+        bookmark.updated_at = now_ms();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    fn delete_bookmark(&mut self, bookmark_id: &str) -> Response {
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let before = unlocked.vault.bookmarks.len();
+        unlocked.vault.bookmarks.retain(|b| b.id != bookmark_id);
+        if unlocked.vault.bookmarks.len() == before {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    fn create_record(&mut self, bookmark_id: &str, input: &RecordInput) -> Response {
+        if input.name().is_empty() {
+            return error(ErrorCode::InvalidRequest, "record name must be non-empty");
+        }
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let record = match build_record(&unlocked.key, input) {
+            Ok(r) => r,
+            Err(response) => return response,
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        // Per-bookmark record name uniqueness (DESIGN.md §4).
+        if let Err(e) = bookmark.add_record(record) {
+            return error(ErrorCode::Duplicate, e.to_string());
+        }
+        bookmark.updated_at = now_ms();
+        let reference = EntryRef {
+            bookmark_id: bookmark_id.to_string(),
+            record_name: input.name().to_string(),
+        }
+        .to_string();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::RecordCreated { reference },
+        }
+    }
+
+    fn update_record(&mut self, bookmark_id: &str, name: &str, input: &RecordInput) -> Response {
+        if input.name().is_empty() {
+            return error(ErrorCode::InvalidRequest, "record name must be non-empty");
+        }
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let record = match build_record(&unlocked.key, input) {
+            Ok(r) => r,
+            Err(response) => return response,
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        // A rename must not collide with a sibling record.
+        if input.name() != name
+            && bookmark.records.iter().any(|r| r.name() == input.name())
+        {
+            return error(
+                ErrorCode::Duplicate,
+                format!(
+                    "record name {:?} already exists in bookmark {bookmark_id:?}",
+                    input.name()
+                ),
+            );
+        }
+        let Some(slot) = bookmark.records.iter_mut().find(|r| r.name() == name) else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no record {name:?} in bookmark {bookmark_id:?}"),
+            );
+        };
+        *slot = record;
+        bookmark.updated_at = now_ms();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    fn delete_record(&mut self, bookmark_id: &str, name: &str) -> Response {
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        let before = bookmark.records.len();
+        bookmark.records.retain(|r| r.name() != name);
+        if bookmark.records.len() == before {
+            return error(
+                ErrorCode::NotFound,
+                format!("no record {name:?} in bookmark {bookmark_id:?}"),
+            );
+        }
+        bookmark.updated_at = now_ms();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// 三态开关 (spec story 15): ⛔ deny / 🔔 ask / ✅ allow whitelisted
+    /// client fingerprints. Only meaningful on secret/ssh-key records.
+    fn set_socket_exposure(
+        &mut self,
+        bookmark_id: &str,
+        name: &str,
+        exposure: &SocketExposure,
+    ) -> Response {
+        if exposure.mode == ExposureMode::Allow && exposure.clients.is_empty() {
+            return error(
+                ErrorCode::InvalidRequest,
+                "socketExposure mode allow requires a non-empty client whitelist",
+            );
+        }
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        let Some(record) = bookmark.records.iter_mut().find(|r| r.name() == name) else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no record {name:?} in bookmark {bookmark_id:?}"),
+            );
+        };
+        match record {
+            VaultRecord::Secret {
+                socket_exposure, ..
+            }
+            | VaultRecord::SshKey {
+                socket_exposure, ..
+            } => *socket_exposure = exposure.clone(),
+            VaultRecord::Note { .. } => {
+                return error(
+                    ErrorCode::InvalidRequest,
+                    "socketExposure applies to secret/ssh-key records only, not notes",
+                )
+            }
+        }
+        bookmark.updated_at = now_ms();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
         }
     }
 
@@ -617,8 +1040,121 @@ impl Core {
     }
 }
 
-fn first_encrypted_field(vault: &Vault) -> Option<&viper_vault::crypto::EncryptedEnvelope> {
-    vault.bookmarks.iter().find_map(|b| {
+/// Build a [`VaultRecord`] from a management-UI [`RecordInput`]:
+/// ciphertext fields are encrypted into `$enc` envelopes here — the core
+/// is the only place plaintext secrets are ever turned into ciphertext.
+fn build_record(key: &VaultKey, input: &RecordInput) -> Result<VaultRecord, Response> {
+    let encrypt = |plaintext: &str| match encrypt_field(key, plaintext.as_bytes()) {
+        Ok(e) => Ok(e),
+        Err(e) => Err(error(ErrorCode::Internal, e.to_string())),
+    };
+    match input {
+        RecordInput::Note { name, content } => Ok(VaultRecord::note(name.clone(), content.clone())),
+        RecordInput::Secret {
+            name,
+            content,
+            socket_exposure,
+        } => {
+            let mut record = VaultRecord::secret(name.clone(), encrypt(content)?);
+            if let VaultRecord::Secret {
+                socket_exposure: slot,
+                ..
+            } = &mut record
+            {
+                *slot = socket_exposure.clone().unwrap_or_default();
+            }
+            Ok(record)
+        }
+        RecordInput::SshKey {
+            name,
+            private_key,
+            public_key,
+            comment,
+            socket_exposure,
+        } => {
+            let mut record = VaultRecord::ssh_key(
+                name.clone(),
+                encrypt(private_key)?,
+                public_key.clone(),
+                comment.clone(),
+            );
+            if let VaultRecord::SshKey {
+                socket_exposure: slot,
+                ..
+            } = &mut record
+            {
+                *slot = socket_exposure.clone().unwrap_or_default();
+            }
+            Ok(record)
+        }
+    }
+}
+
+/// Project a model bookmark into its plaintext-metadata list view
+/// (§7.4): ciphertext fields are never included.
+fn list_bookmark(vault: &Vault, b: &Bookmark) -> ListBookmark {
+    let resolve = |ids: &[String], all: &[Tag]| -> Vec<Tag> {
+        ids.iter()
+            .filter_map(|id| all.iter().find(|t| &t.id == id).cloned())
+            .collect()
+    };
+    ListBookmark {
+        bookmark_id: b.id.clone(),
+        title: b.title.clone(),
+        remarks: b.remarks.clone(),
+        status: b.status,
+        tags: resolve(&b.tags, &vault.tags),
+        linked_infos: b
+            .linked_infos
+            .iter()
+            .filter_map(|id| vault.linked_infos.iter().find(|l| &l.id == id).cloned())
+            .collect(),
+        urls: b.urls.clone(),
+        accounts: b.accounts.iter().map(|a| a.username.clone()).collect(),
+        records: b
+            .records
+            .iter()
+            .map(|r| match r {
+                VaultRecord::Note { name, .. } => ListRecord {
+                    name: name.clone(),
+                    template: RecordTemplate::Note,
+                    socket_exposure: None,
+                    public_key: None,
+                    comment: None,
+                },
+                VaultRecord::Secret {
+                    name,
+                    socket_exposure,
+                    ..
+                } => ListRecord {
+                    name: name.clone(),
+                    template: RecordTemplate::Secret,
+                    socket_exposure: Some(socket_exposure.clone()),
+                    public_key: None,
+                    comment: None,
+                },
+                VaultRecord::SshKey {
+                    name,
+                    public_key,
+                    comment,
+                    socket_exposure,
+                    ..
+                } => ListRecord {
+                    name: name.clone(),
+                    template: RecordTemplate::SshKey,
+                    socket_exposure: Some(socket_exposure.clone()),
+                    public_key: Some(public_key.clone()),
+                    comment: Some(comment.clone()),
+                },
+            })
+            .collect(),
+        created_at: b.created_at,
+        updated_at: b.updated_at,
+        last_used_at: b.last_used_at,
+    }
+}
+
+fn first_encrypted_field(vault: &Vault) -> Option<&viper_vault::crypto::EncryptedEnvelope> {    vault.bookmarks.iter().find_map(|b| {
         b.accounts
             .iter()
             .map(|a| &a.password)
@@ -1077,9 +1613,915 @@ mod tests {
         ));
     }
 
+    // ── Bookmark CRUD (spec stories 11–13, ticket 06) ────────────────────
+
+    use viper_vault::wire::{LinkedInfoInput, RecordTemplate, TagInput};
+
+    fn create_bookmark(core: &mut Core, fp: &str, title: &str) -> Response {
+        core.handle(
+            &Request::CreateBookmark {
+                title: title.into(),
+                remarks: String::new(),
+                tags: vec![],
+                linked_infos: vec![],
+                urls: vec![],
+            },
+            fp,
+        )
+    }
+
+    fn list_bookmarks(core: &mut Core, fp: &str) -> Vec<viper_vault::wire::ListBookmark> {
+        let Response::List { bookmarks } = core.handle(&Request::List, fp) else {
+            panic!("list failed")
+        };
+        bookmarks
+    }
+
     #[test]
-    fn boot_with_corrupt_vault_is_read_only_error_state() {
-        let dir = tempfile::tempdir().unwrap();
+    fn create_bookmark_then_list_shows_full_metadata() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+
+        let Response::BookmarkCreated { bookmark_id } = core.handle(
+            &Request::CreateBookmark {
+                title: "work email".into(),
+                remarks: "the corp one".into(),
+                tags: vec![
+                    TagInput {
+                        id: None,
+                        name: "work".into(),
+                        color: "blue".into(),
+                    },
+                    TagInput {
+                        id: None,
+                        name: "mail".into(),
+                        color: String::new(),
+                    },
+                ],
+                linked_infos: vec![LinkedInfoInput {
+                    id: None,
+                    name: "backup".into(),
+                    value: "backup@example.com".into(),
+                }],
+                urls: vec![
+                    viper_vault::model::UrlRule {
+                        url: "https://mail.example.com".into(),
+                        match_: viper_vault::model::MatchRule::Host,
+                    },
+                    viper_vault::model::UrlRule {
+                        url: "https://mail.example.com/login".into(),
+                        match_: viper_vault::model::MatchRule::Exact,
+                    },
+                ],
+            },
+            &fp,
+        ) else {
+            panic!("create-bookmark failed")
+        };
+
+        let bookmarks = list_bookmarks(&mut core, &fp);
+        assert_eq!(bookmarks.len(), 1);
+        let b = &bookmarks[0];
+        assert_eq!(b.bookmark_id, bookmark_id);
+        assert_eq!(b.title, "work email");
+        assert_eq!(b.remarks, "the corp one");
+        assert_eq!(b.status, viper_vault::model::BookmarkStatus::Active);
+        assert_eq!(b.tags.len(), 2);
+        assert_eq!(b.tags[0].name, "work");
+        assert_eq!(b.tags[0].color, "blue");
+        assert_eq!(b.linked_infos.len(), 1);
+        assert_eq!(b.linked_infos[0].value, "backup@example.com");
+        assert_eq!(b.urls.len(), 2);
+        assert_eq!(b.urls[1].match_, viper_vault::model::MatchRule::Exact);
+        assert!(b.records.is_empty());
+        assert!(b.created_at > 0 && b.updated_at > 0);
+    }
+
+    #[test]
+    fn duplicate_title_is_rejected_even_when_archived() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::BookmarkCreated { bookmark_id } = create_bookmark(&mut core, &fp, "email")
+        else {
+            panic!("create failed")
+        };
+        // Active clash.
+        assert!(matches!(
+            create_bookmark(&mut core, &fp, "email"),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+        // Archive it; the title stays reserved (active + archived, §4).
+        assert_eq!(
+            core.handle(
+                &Request::SetBookmarkStatus {
+                    bookmark_id: bookmark_id.clone(),
+                    status: viper_vault::model::BookmarkStatus::Archived,
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert!(matches!(
+            create_bookmark(&mut core, &fp, "email"),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+        // Renaming the archived one onto a taken title is rejected too.
+        assert!(matches!(
+            create_bookmark(&mut core, &fp, "bank"),
+            Response::BookmarkCreated { .. }
+        ));
+        assert!(matches!(
+            core.handle(
+                &Request::UpdateBookmark {
+                    bookmark_id: bookmark_id.clone(),
+                    title: "bank".into(),
+                    remarks: String::new(),
+                    tags: vec![],
+                    linked_infos: vec![],
+                    urls: vec![],
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn update_bookmark_replaces_metadata_and_can_rename_onto_itself() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::BookmarkCreated { bookmark_id } = create_bookmark(&mut core, &fp, "email")
+        else {
+            panic!("create failed")
+        };
+        // Renaming onto its own current title is fine (excluded from the
+        // uniqueness check).
+        assert_eq!(
+            core.handle(
+                &Request::UpdateBookmark {
+                    bookmark_id: bookmark_id.clone(),
+                    title: "email".into(),
+                    remarks: "updated".into(),
+                    tags: vec![],
+                    linked_infos: vec![],
+                    urls: vec![viper_vault::model::UrlRule {
+                        url: "https://example.com/".into(),
+                        match_: viper_vault::model::MatchRule::Prefix,
+                    }],
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        let bookmarks = list_bookmarks(&mut core, &fp);
+        assert_eq!(bookmarks[0].title, "email");
+        assert_eq!(bookmarks[0].remarks, "updated");
+        assert_eq!(bookmarks[0].urls.len(), 1);
+        assert_eq!(bookmarks[0].urls[0].match_, viper_vault::model::MatchRule::Prefix);
+
+        // Updating a nonexistent bookmark is not-found.
+        assert!(matches!(
+            core.handle(
+                &Request::UpdateBookmark {
+                    bookmark_id: "00000000-0000-4000-8000-000000000000".into(),
+                    title: "x".into(),
+                    remarks: String::new(),
+                    tags: vec![],
+                    linked_infos: vec![],
+                    urls: vec![],
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn archive_unarchive_and_delete_bookmark() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::BookmarkCreated { bookmark_id } = create_bookmark(&mut core, &fp, "email")
+        else {
+            panic!("create failed")
+        };
+        assert_eq!(
+            core.handle(
+                &Request::SetBookmarkStatus {
+                    bookmark_id: bookmark_id.clone(),
+                    status: viper_vault::model::BookmarkStatus::Archived,
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert_eq!(
+            list_bookmarks(&mut core, &fp)[0].status,
+            viper_vault::model::BookmarkStatus::Archived
+        );
+        assert_eq!(
+            core.handle(
+                &Request::SetBookmarkStatus {
+                    bookmark_id: bookmark_id.clone(),
+                    status: viper_vault::model::BookmarkStatus::Active,
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        // Physical deletion (ADR-0002): gone from the list entirely.
+        assert_eq!(
+            core.handle(
+                &Request::DeleteBookmark {
+                    bookmark_id: bookmark_id.clone(),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert!(list_bookmarks(&mut core, &fp).is_empty());
+        assert!(matches!(
+            core.handle(
+                &Request::DeleteBookmark { bookmark_id },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn bookmark_crud_writes_through_to_disk() {
+        let (mut core, dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        create_bookmark(&mut core, &fp, "email");
+        // The core is the sole writer: every change is flushed immediately.
+        let text = std::fs::read_to_string(dir.path().join("vault.json")).unwrap();
+        let vault = viper_vault::ser::parse(&text).unwrap();
+        assert_eq!(vault.bookmarks.len(), 1);
+        assert_eq!(vault.bookmarks[0].title, "email");
+    }
+
+    #[test]
+    fn empty_title_is_rejected() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        assert!(matches!(
+            create_bookmark(&mut core, &fp, ""),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn locked_vault_lists_metadata_but_rejects_writes() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::BookmarkCreated { bookmark_id } = core.handle(
+            &Request::CreateBookmark {
+                title: "email".into(),
+                remarks: "meta".into(),
+                tags: vec![TagInput {
+                    id: None,
+                    name: "work".into(),
+                    color: "blue".into(),
+                }],
+                linked_infos: vec![],
+                urls: vec![viper_vault::model::UrlRule {
+                    url: "https://example.com".into(),
+                    match_: viper_vault::model::MatchRule::Host,
+                }],
+            },
+            &fp,
+        ) else {
+            panic!("create failed")
+        };
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+
+        // §7.4: plaintext metadata stays listable while locked…
+        let bookmarks = list_bookmarks(&mut core, &fp);
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].title, "email");
+        assert_eq!(bookmarks[0].remarks, "meta");
+        assert_eq!(bookmarks[0].tags[0].name, "work");
+
+        // …but every write is rejected with a clear code.
+        for request in [
+            Request::CreateBookmark {
+                title: "other".into(),
+                remarks: String::new(),
+                tags: vec![],
+                linked_infos: vec![],
+                urls: vec![],
+            },
+            Request::UpdateBookmark {
+                bookmark_id: bookmark_id.clone(),
+                title: "email2".into(),
+                remarks: String::new(),
+                tags: vec![],
+                linked_infos: vec![],
+                urls: vec![],
+            },
+            Request::SetBookmarkStatus {
+                bookmark_id: bookmark_id.clone(),
+                status: viper_vault::model::BookmarkStatus::Archived,
+            },
+            Request::DeleteBookmark { bookmark_id },
+        ] {
+            assert!(
+                matches!(
+                    core.handle(&request, &fp),
+                    Response::Error {
+                        code: ErrorCode::Locked,
+                        ..
+                    }
+                ),
+                "{request:?} must be rejected while locked"
+            );
+        }
+    }
+
+    use viper_vault::wire::RecordInput;
+
+    fn create_record(core: &mut Core, fp: &str, bookmark_id: &str, record: RecordInput) -> Response {
+        core.handle(
+            &Request::CreateRecord {
+                bookmark_id: bookmark_id.into(),
+                record,
+            },
+            fp,
+        )
+    }
+
+    /// A core with an unlocked vault and one bookmark; returns its id.
+    fn core_with_bookmark() -> (Core, tempfile::TempDir, String, String) {
+        let (mut core, dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::BookmarkCreated { bookmark_id } = create_bookmark(&mut core, &fp, "email")
+        else {
+            panic!("create failed")
+        };
+        (core, dir, fp, bookmark_id)
+    }
+
+    #[test]
+    fn record_templates_create_and_get_roundtrip() {
+        let (mut core, _dir, fp, bid) = core_with_bookmark();
+        // note: plaintext content.
+        let Response::RecordCreated { reference } = create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Note {
+                name: "recovery-codes".into(),
+                content: "1111 2222".into(),
+            },
+        ) else {
+            panic!("create note failed")
+        };
+        assert_eq!(
+            get(&mut core, &fp, &reference),
+            Response::Secret {
+                reference: reference.clone(),
+                content: "1111 2222".into()
+            }
+        );
+        // secret: encrypted content.
+        let Response::RecordCreated { reference } = create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Secret {
+                name: "api-key".into(),
+                content: "s3cr3t".into(),
+                socket_exposure: None,
+            },
+        ) else {
+            panic!("create secret failed")
+        };
+        assert!(matches!(
+            get(&mut core, &fp, &reference),
+            Response::Secret { content, .. } if content == "s3cr3t"
+        ));
+        // ssh-key: encrypted private key + plaintext public key/comment.
+        let Response::RecordCreated { reference } = create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::SshKey {
+                name: "deploy".into(),
+                private_key: "OPENSSH-PRIVATE".into(),
+                public_key: "ssh-ed25519 AAAA".into(),
+                comment: "deploy key".into(),
+                socket_exposure: None,
+            },
+        ) else {
+            panic!("create ssh-key failed")
+        };
+        assert!(matches!(
+            get(&mut core, &fp, &reference),
+            Response::Secret { content, .. } if content == "OPENSSH-PRIVATE"
+        ));
+
+        // The list shows per-template metadata: the ssh-key's public key
+        // and comment are plaintext; contents never appear.
+        let bookmarks = list_bookmarks(&mut core, &fp);
+        let records = &bookmarks[0].records;
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].template, RecordTemplate::Note);
+        assert_eq!(records[1].template, RecordTemplate::Secret);
+        assert_eq!(records[2].template, RecordTemplate::SshKey);
+        assert_eq!(records[2].public_key.as_deref(), Some("ssh-ed25519 AAAA"));
+        assert_eq!(records[2].comment.as_deref(), Some("deploy key"));
+        // socketExposure defaults to ⛔ (deny, serialized as mode deny).
+        assert_eq!(
+            records[1].socket_exposure.as_ref().map(|e| e.mode),
+            Some(viper_vault::model::ExposureMode::Deny)
+        );
+    }
+
+    #[test]
+    fn duplicate_record_name_is_rejected_across_templates() {
+        let (mut core, _dir, fp, bid) = core_with_bookmark();
+        assert!(matches!(
+            create_record(
+                &mut core,
+                &fp,
+                &bid,
+                RecordInput::Note {
+                    name: "n".into(),
+                    content: "v1".into(),
+                },
+            ),
+            Response::RecordCreated { .. }
+        ));
+        // Same name, different template: still a clash (per-bookmark
+        // uniqueness, DESIGN.md §4).
+        assert!(matches!(
+            create_record(
+                &mut core,
+                &fp,
+                &bid,
+                RecordInput::Secret {
+                    name: "n".into(),
+                    content: "v2".into(),
+                    socket_exposure: None,
+                },
+            ),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+        // Records in a DIFFERENT bookmark may reuse the name.
+        let Response::BookmarkCreated { bookmark_id: bid2 } =
+            create_bookmark(&mut core, &fp, "bank")
+        else {
+            panic!("create failed")
+        };
+        assert!(matches!(
+            create_record(
+                &mut core,
+                &fp,
+                &bid2,
+                RecordInput::Note {
+                    name: "n".into(),
+                    content: "v".into(),
+                },
+            ),
+            Response::RecordCreated { .. }
+        ));
+        // Empty name and unknown bookmark are clear rejections.
+        assert!(matches!(
+            create_record(
+                &mut core,
+                &fp,
+                &bid,
+                RecordInput::Note {
+                    name: String::new(),
+                    content: "v".into(),
+                },
+            ),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        assert!(matches!(
+            create_record(
+                &mut core,
+                &fp,
+                "00000000-0000-4000-8000-000000000000",
+                RecordInput::Note {
+                    name: "n".into(),
+                    content: "v".into(),
+                },
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn update_record_renames_and_replaces_content() {
+        let (mut core, _dir, fp, bid) = core_with_bookmark();
+        let Response::RecordCreated { reference } = create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Secret {
+                name: "api-key".into(),
+                content: "old".into(),
+                socket_exposure: None,
+            },
+        ) else {
+            panic!("create failed")
+        };
+        // Rename + rotate the secret.
+        assert_eq!(
+            core.handle(
+                &Request::UpdateRecord {
+                    bookmark_id: bid.clone(),
+                    name: "api-key".into(),
+                    record: RecordInput::Secret {
+                        name: "api-key-2026".into(),
+                        content: "new".into(),
+                        socket_exposure: None,
+                    },
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        // The old 条目引用 is gone; the new one serves the new content.
+        assert!(matches!(
+            get(&mut core, &fp, &reference),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            get(&mut core, &fp, &format!("{bid}/api-key-2026")),
+            Response::Secret { content, .. } if content == "new"
+        ));
+        // Renaming onto a sibling's name is rejected.
+        create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Note {
+                name: "note".into(),
+                content: "x".into(),
+            },
+        );
+        assert!(matches!(
+            core.handle(
+                &Request::UpdateRecord {
+                    bookmark_id: bid.clone(),
+                    name: "api-key-2026".into(),
+                    record: RecordInput::Secret {
+                        name: "note".into(),
+                        content: "new".into(),
+                        socket_exposure: None,
+                    },
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+        // Updating a nonexistent record is not-found.
+        assert!(matches!(
+            core.handle(
+                &Request::UpdateRecord {
+                    bookmark_id: bid.clone(),
+                    name: "ghost".into(),
+                    record: RecordInput::Note {
+                        name: "ghost".into(),
+                        content: "x".into(),
+                    },
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn delete_record_removes_it() {
+        let (mut core, _dir, fp, bid) = core_with_bookmark();
+        let Response::RecordCreated { reference } = create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Note {
+                name: "n".into(),
+                content: "v".into(),
+            },
+        ) else {
+            panic!("create failed")
+        };
+        assert_eq!(
+            core.handle(
+                &Request::DeleteRecord {
+                    bookmark_id: bid.clone(),
+                    name: "n".into(),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert!(matches!(
+            get(&mut core, &fp, &reference),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            core.handle(
+                &Request::DeleteRecord {
+                    bookmark_id: bid,
+                    name: "n".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn socket_exposure_three_states_on_secret_and_ssh_key() {
+        let (mut core, _dir, fp, bid) = core_with_bookmark();
+        create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Secret {
+                name: "api-key".into(),
+                content: "s3cr3t".into(),
+                socket_exposure: None,
+            },
+        );
+        create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Note {
+                name: "note".into(),
+                content: "x".into(),
+            },
+        );
+
+        // 🔔 ask every time.
+        assert_eq!(
+            core.handle(
+                &Request::SetSocketExposure {
+                    bookmark_id: bid.clone(),
+                    name: "api-key".into(),
+                    exposure: viper_vault::model::SocketExposure {
+                        mode: viper_vault::model::ExposureMode::Ask,
+                        clients: vec![],
+                    },
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        // ✅ allow whitelisted client fingerprints.
+        assert_eq!(
+            core.handle(
+                &Request::SetSocketExposure {
+                    bookmark_id: bid.clone(),
+                    name: "api-key".into(),
+                    exposure: viper_vault::model::SocketExposure::allow(vec!["fp-a".into()]),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        let bookmarks = list_bookmarks(&mut core, &fp);
+        let exposure = bookmarks[0].records[0].socket_exposure.as_ref().unwrap();
+        assert_eq!(exposure.mode, viper_vault::model::ExposureMode::Allow);
+        assert_eq!(exposure.clients, vec!["fp-a".to_string()]);
+
+        // ✅ with an empty whitelist is meaningless and rejected.
+        assert!(matches!(
+            core.handle(
+                &Request::SetSocketExposure {
+                    bookmark_id: bid.clone(),
+                    name: "api-key".into(),
+                    exposure: viper_vault::model::SocketExposure {
+                        mode: viper_vault::model::ExposureMode::Allow,
+                        clients: vec![],
+                    },
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        // Notes have no socketExposure.
+        assert!(matches!(
+            core.handle(
+                &Request::SetSocketExposure {
+                    bookmark_id: bid.clone(),
+                    name: "note".into(),
+                    exposure: viper_vault::model::SocketExposure::default(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        // Unknown record.
+        assert!(matches!(
+            core.handle(
+                &Request::SetSocketExposure {
+                    bookmark_id: bid,
+                    name: "ghost".into(),
+                    exposure: viper_vault::model::SocketExposure::default(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn encrypted_fields_land_on_disk_as_envelopes() {
+        let (mut core, dir, fp, bid) = core_with_bookmark();
+        create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Secret {
+                name: "api-key".into(),
+                content: "s3cr3t".into(),
+                socket_exposure: None,
+            },
+        );
+        create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::SshKey {
+                name: "deploy".into(),
+                private_key: "OPENSSH-PRIVATE".into(),
+                public_key: "ssh-ed25519 AAAA".into(),
+                comment: String::new(),
+                socket_exposure: None,
+            },
+        );
+        // Write-through: the file on disk holds $enc envelopes for the
+        // ciphertext fields; plaintext never appears (DESIGN.md §5).
+        let text = std::fs::read_to_string(dir.path().join("vault.json")).unwrap();
+        assert!(!text.contains("s3cr3t"));
+        assert!(!text.contains("OPENSSH-PRIVATE"));
+        // Plaintext metadata and the ssh PUBLIC key stay readable.
+        assert!(text.contains("api-key"));
+        assert!(text.contains("ssh-ed25519 AAAA"));
+        let vault = viper_vault::ser::parse(&text).unwrap();
+        let records = &vault.bookmarks[0].records;
+        assert!(matches!(
+            &records[0],
+            VaultRecord::Secret { content, .. } if !content.data_b64().is_empty()
+        ));
+        assert!(matches!(&records[1], VaultRecord::SshKey { .. }));
+    }
+
+    #[test]
+    fn locked_vault_rejects_record_and_exposure_writes() {
+        let (mut core, _dir, fp, bid) = core_with_bookmark();
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        for request in [
+            Request::CreateRecord {
+                bookmark_id: bid.clone(),
+                record: RecordInput::Note {
+                    name: "n".into(),
+                    content: "v".into(),
+                },
+            },
+            Request::UpdateRecord {
+                bookmark_id: bid.clone(),
+                name: "n".into(),
+                record: RecordInput::Note {
+                    name: "n".into(),
+                    content: "v".into(),
+                },
+            },
+            Request::DeleteRecord {
+                bookmark_id: bid.clone(),
+                name: "n".into(),
+            },
+            Request::SetSocketExposure {
+                bookmark_id: bid,
+                name: "n".into(),
+                exposure: viper_vault::model::SocketExposure::default(),
+            },
+        ] {
+            assert!(
+                matches!(
+                    core.handle(&request, &fp),
+                    Response::Error {
+                        code: ErrorCode::Locked,
+                        ..
+                    }
+                ),
+                "{request:?} must be rejected while locked"
+            );
+        }
+    }
+
+    #[test]
+    fn record_crud_survives_restart() {
+        let (mut core, dir, fp, bid) = core_with_bookmark();
+        let Response::RecordCreated { reference } = create_record(
+            &mut core,
+            &fp,
+            &bid,
+            RecordInput::Secret {
+                name: "api-key".into(),
+                content: "s3cr3t".into(),
+                socket_exposure: Some(viper_vault::model::SocketExposure::allow(vec![
+                    "fp-a".into()
+                ])),
+            },
+        ) else {
+            panic!("create failed")
+        };
+        drop(core);
+        // Reboot over the same directory: the record and its exposure
+        // policy are persisted; unlock restores access.
+        let store = VaultStore::open(dir.path()).unwrap();
+        let mut core = Core::boot(store, KdfParams::for_testing());
+        assert_eq!(
+            core.handle(&Request::Unlock {
+                master_password: "pw".into()
+            }, &fp),
+            Response::Ok
+        );
+        assert!(matches!(
+            get(&mut core, &fp, &reference),
+            Response::Secret { content, .. } if content == "s3cr3t"
+        ));
+        let bookmarks = list_bookmarks(&mut core, &fp);
+        let exposure = bookmarks[0].records[0].socket_exposure.as_ref().unwrap();
+        assert_eq!(exposure.mode, viper_vault::model::ExposureMode::Allow);
+        assert_eq!(exposure.clients, vec!["fp-a".to_string()]);
+    }
+
+    #[test]
+    fn boot_with_corrupt_vault_is_read_only_error_state() {        let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("vault.json"), "<<<<<<< HEAD\ngarbage").unwrap();
         let shim = Identity::generate();
         shim.save(&dir.path().join("shim.identity")).unwrap();

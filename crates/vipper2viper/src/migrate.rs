@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use viper_vault::crypto::{decrypt_field, derive_key, encrypt_field_with_nonce, KdfParams, VaultKey};
 use viper_vault::disk::VaultStore;
 use viper_vault::model::{
-    Account, Bookmark, LinkedInfo, Tag, UrlRule, Vault, VaultRecord,
+    dedup, Account, Bookmark, LinkedInfo, Tag, UrlRule, Vault, VaultRecord,
 };
 
 use crate::error::{Error, Result};
@@ -285,24 +285,6 @@ fn record_name(r: &ExportRecord) -> &str {
         | ExportRecord::Secret { name, .. }
         | ExportRecord::SshKey { name, .. } => name,
     }
-}
-
-/// Deduplicate against `used` by appending `" (2)"`, `" (3)"`, …
-/// (spec story 13: numeric suffixes, never block). The chosen name is
-/// inserted into `used`.
-fn dedup(want: &str, used: &mut HashSet<String>) -> String {
-    if !used.contains(want) {
-        used.insert(want.to_string());
-        return want.to_string();
-    }
-    for n in 2u32.. {
-        let candidate = format!("{want} ({n})");
-        if !used.contains(&candidate) {
-            used.insert(candidate.clone());
-            return candidate;
-        }
-    }
-    unreachable!()
 }
 
 /// Merge the export's global tags / linkedInfos into the vault by id:

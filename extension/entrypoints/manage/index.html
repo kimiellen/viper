@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>viper — bookmarks</title>
+    <style>
+      body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; max-width: 900px; }
+      section[hidden], [hidden] { display: none !important; }
+      #error { color: #b00020; white-space: pre-wrap; }
+      #status { color: #555; white-space: pre-wrap; }
+      input, select, textarea, button { font: inherit; }
+      .row { display: flex; gap: 8px; margin: 6px 0; align-items: center; flex-wrap: wrap; }
+      .bookmark { border: 1px solid #ccc; border-radius: 6px; padding: 10px; margin: 10px 0; }
+      .bookmark.archived { opacity: 0.6; }
+      .bookmark h2 { margin: 0 0 6px; font-size: 16px; }
+      .badge { font-size: 12px; border: 1px solid #999; border-radius: 4px; padding: 1px 5px; }
+      .record { border-top: 1px dashed #ddd; padding: 6px 0; }
+      .record .name { font-weight: 600; }
+      .meta { color: #666; font-size: 12px; }
+      button.danger { background: #b00020; color: #fff; border: 0; padding: 4px 8px; }
+      fieldset { border: 1px solid #ddd; border-radius: 6px; margin: 8px 0; }
+      label { display: block; margin: 4px 0; }
+      label > span { display: inline-block; min-width: 110px; }
+      input[type='text'], input[type='password'], textarea { min-width: 260px; }
+    </style>
+  </head>
+  <body>
+    <h1>viper — bookmark management</h1>
+    <p id="status"></p>
+    <p id="error"></p>
+
+    <section id="loading" data-mode="loading">Connecting to viper-core…</section>
+
+    <section id="pairing-pending" data-mode="pairing-pending" hidden>
+      <p>This channel is awaiting pairing approval.</p>
+    </section>
+
+    <section id="error-mode" data-mode="error" hidden>
+      <p>Something went wrong; see the error above.</p>
+    </section>
+
+    <section id="main" data-mode="main" hidden>
+      <div class="row">
+        <input id="search" type="text" placeholder="search titles, tags, urls, records…" />
+        <span id="lock-hint" class="meta" hidden>Vault locked — metadata searchable, writes disabled.</span>
+      </div>
+
+      <fieldset id="new-bookmark" data-writable>
+        <legend>New bookmark</legend>
+        <label><span>Title</span><input id="nb-title" type="text" /></label>
+        <label><span>Remarks</span><input id="nb-remarks" type="text" /></label>
+        <label><span>Tags</span><input id="nb-tags" type="text" placeholder="work:blue, personal" /></label>
+        <label><span>Linked infos</span><input id="nb-infos" type="text" placeholder="backup email=b@example.com" /></label>
+        <label><span>URL rules</span><textarea id="nb-urls" rows="2" placeholder="host https://mail.example.com&#10;prefix https://app.example/"></textarea></label>
+        <button id="nb-create">Create bookmark</button>
+      </fieldset>
+
+      <div id="bookmarks"></div>
+    </section>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -50,14 +50,137 @@ export type Request =
   /** Enumerate plaintext metadata (`full` capability only). */
   | { op: 'list' }
   | { op: 'approve-client'; fingerprint: string }
-  | { op: 'revoke-client'; fingerprint: string };
+  | { op: 'revoke-client'; fingerprint: string }
+  // ── Bookmark CRUD (spec stories 11–13; ticket 06) ──────────────────────
+  // All management writes require an unlocked vault and the `full`
+  // capability; the core is the sole writer (write-through to disk).
+  | {
+      op: 'create-bookmark';
+      title: string;
+      remarks?: string;
+      tags?: TagInput[];
+      linked_infos?: LinkedInfoInput[];
+      urls?: UrlRule[];
+    }
+  | {
+      op: 'update-bookmark';
+      bookmark_id: string;
+      title: string;
+      remarks?: string;
+      tags?: TagInput[];
+      linked_infos?: LinkedInfoInput[];
+      urls?: UrlRule[];
+    }
+  /** Archive / unarchive; the title stays reserved while archived. */
+  | { op: 'set-bookmark-status'; bookmark_id: string; status: BookmarkStatus }
+  /** Physical deletion (no tombstones, ADR-0002). */
+  | { op: 'delete-bookmark'; bookmark_id: string }
+  | { op: 'create-record'; bookmark_id: string; record: RecordInput }
+  | { op: 'update-record'; bookmark_id: string; name: string; record: RecordInput }
+  | { op: 'delete-record'; bookmark_id: string; name: string }
+  /** 三态开关 (story 15): ⛔ / 🔔 / ✅ per client-fingerprint whitelist. */
+  | { op: 'set-socket-exposure'; bookmark_id: string; name: string; exposure: SocketExposure };
 
-/** One bookmark in a `list` response: plaintext metadata only. */
+/** Bookmark lifecycle state (mirrors model::BookmarkStatus). */
+export type BookmarkStatus = 'active' | 'archived';
+
+/** URL match rule kinds (mirrors model::MatchRule). */
+export type MatchRule = 'host' | 'exact' | 'prefix';
+
+/** URL match rule (mirrors model::UrlRule). */
+export interface UrlRule {
+  url: string;
+  match: MatchRule;
+}
+
+/** 三态开关 states (mirrors model::ExposureMode). */
+export type ExposureMode = 'deny' | 'ask' | 'allow';
+
+/** socketExposure (mirrors model::SocketExposure): ⛔ deny (default) /
+ *  🔔 ask each time / ✅ allow whitelisted client fingerprints. */
+export interface SocketExposure {
+  mode: ExposureMode;
+  /** Client fingerprints; only meaningful when `mode` is `allow`. */
+  clients?: string[];
+}
+
+/** A global tag, referenced from bookmarks by id (mirrors model::Tag). */
+export interface Tag {
+  id: string;
+  name: string;
+  color: string;
+}
+
+/** A global linked info (mirrors model::LinkedInfo); value stays plaintext. */
+export interface LinkedInfo {
+  id: string;
+  name: string;
+  value: string;
+}
+
+/** A tag as the management UI submits it: `id` absent = the core creates
+ *  a new global tag and assigns the id. */
+export interface TagInput {
+  id?: string;
+  name: string;
+  color?: string;
+}
+
+/** A linked info as the management UI submits it; same id semantics. */
+export interface LinkedInfoInput {
+  id?: string;
+  name: string;
+  value?: string;
+}
+
+/** The record template tag (mirrors the model's `template` values). */
+export type RecordTemplate = 'note' | 'secret' | 'ssh-key';
+
+/** A record as submitted by the management UI (plaintext over the
+ *  encrypted channel; the core encrypts the ciphertext fields). */
+export type RecordInput =
+  | { template: 'note'; name: string; content: string }
+  | { template: 'secret'; name: string; content: string; socket_exposure?: SocketExposure }
+  | {
+      template: 'ssh-key';
+      name: string;
+      private_key: string;
+      public_key: string;
+      comment?: string;
+      socket_exposure?: SocketExposure;
+    };
+
+/** One record in a `list` response: metadata only, never content. */
+export interface ListRecord {
+  name: string;
+  template: RecordTemplate;
+  /** Present on secret/ssh-key records (absent = default ⛔). */
+  socket_exposure?: SocketExposure;
+  /** ssh-key only: the plaintext public key. */
+  public_key?: string;
+  /** ssh-key only: the plaintext comment. */
+  comment?: string;
+}
+
+/** One bookmark in a `list` response: plaintext metadata only — readable
+ *  (and searchable) while locked (DESIGN.md §7.4). Ciphertext fields
+ *  never appear here. */
 export interface ListBookmark {
   bookmark_id: string;
   title: string;
-  /** Record names; the 条目引用 is `<bookmark_id>/<record name>`. */
-  records: string[];
+  remarks: string;
+  status: BookmarkStatus;
+  /** Resolved global tags referenced by this bookmark. */
+  tags: Tag[];
+  /** Resolved global linked infos referenced by this bookmark. */
+  linked_infos: LinkedInfo[];
+  urls: UrlRule[];
+  /** Account usernames (passwords are ciphertext and never listed). */
+  accounts: string[];
+  records: ListRecord[];
+  created_at: number;
+  updated_at: number;
+  last_used_at: number;
 }
 
 /** Core → client responses (encrypted). */
@@ -67,6 +190,8 @@ export type Response =
   | { result: 'put-secret'; reference: string }
   | { result: 'secret'; reference: string; content: string }
   | { result: 'list'; bookmarks: ListBookmark[] }
+  | { result: 'bookmark-created'; bookmark_id: string }
+  | { result: 'record-created'; reference: string }
   | { result: 'error'; code: ErrorCode; message: string };
 
 /** Handshake frames (plaintext, before the session key exists). */

@@ -81,13 +81,10 @@ export default defineBackground(() => {
         case 'list':
           return controller.list();
         default:
-          // Later tickets extend the surface (put-secret, get, git
-          // buttons, export); everything else is refused here.
-          return {
-            result: 'error',
-            code: 'invalid-request',
-            message: `unsupported op: ${String(request.op)}`,
-          };
+          // CRUD / get / exposure ops (ticket 06) and later surfaces
+          // (git buttons, export) pass through; the core owns all
+          // policy and rejects anything unsupported.
+          return controller.call(request);
       }
     })().then(
       (response) => sendResponse(response),

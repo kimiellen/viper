@@ -51,7 +51,7 @@ class DomView implements View {
       const item = document.createElement('li');
       item.textContent =
         bookmark.records.length > 0
-          ? `${bookmark.title} — ${bookmark.records.join(', ')}`
+          ? `${bookmark.title} — ${bookmark.records.map((r) => r.name).join(', ')}`
           : bookmark.title;
       list.appendChild(item);
     }

@@ -88,11 +88,11 @@ describe('popup UI states', () => {
     expect(bookmarks).toEqual({
       method: 'setBookmarks',
       arg: [
-        {
+        expect.objectContaining({
           bookmark_id: expect.stringMatching(/^00000000-/),
           title: 'work email',
-          records: ['api-key'],
-        },
+          records: [{ name: 'api-key', template: 'secret', socket_exposure: { mode: 'deny' } }],
+        }),
       ],
     });
   });

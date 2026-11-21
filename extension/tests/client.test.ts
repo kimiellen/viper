@@ -65,11 +65,13 @@ describe('ViperClient contract', () => {
 
     // §7.4: plaintext metadata (search/list) stays readable while locked.
     const list = await client.list();
-    expect(list).toEqual({
-      result: 'list',
-      bookmarks: [
-        { bookmark_id: reference.split('/')[0], title: 'work email', records: ['api-key'] },
-      ],
+    if (list.result !== 'list') throw new Error('list failed');
+    expect(list.bookmarks).toHaveLength(1);
+    expect(list.bookmarks[0]).toMatchObject({
+      bookmark_id: reference.split('/')[0],
+      title: 'work email',
+      status: 'active',
+      records: [{ name: 'api-key', template: 'secret' }],
     });
     // …but the secret itself is locked away with a clear code.
     expect(await client.get(reference)).toEqual({

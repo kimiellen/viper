@@ -293,16 +293,17 @@ fn shim_forwards_full_extension_session_verbatim() {
             ..
         }
     ));
+    let Response::List { bookmarks } = call(pipe, &mut session, &Request::List) else {
+        panic!("list failed")
+    };
+    assert_eq!(bookmarks.len(), 1);
     assert_eq!(
-        call(pipe, &mut session, &Request::List),
-        Response::List {
-            bookmarks: vec![viper_vault::wire::ListBookmark {
-                bookmark_id: reference.split('/').next().unwrap().to_string(),
-                title: "work email".into(),
-                records: vec!["api-key".into()],
-            }]
-        }
+        bookmarks[0].bookmark_id,
+        reference.split('/').next().unwrap()
     );
+    assert_eq!(bookmarks[0].title, "work email");
+    assert_eq!(bookmarks[0].records.len(), 1);
+    assert_eq!(bookmarks[0].records[0].name, "api-key");
 
     // Unlock: wrong password is a clear rejection; the right one restores.
     assert!(matches!(

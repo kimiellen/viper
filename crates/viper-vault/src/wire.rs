@@ -19,6 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::model::{BookmarkStatus, LinkedInfo, SocketExposure, Tag, UrlRule};
 
 /// Self-describing ciphertext packet carried on the wire after the
 /// handshake: `{"v":1,"iv":"<b64>","data":"<b64>"}` (DESIGN.md §3).
@@ -91,6 +92,135 @@ pub enum Request {
     /// Revoke a client: delete its fingerprint from `clients.json`,
     /// effective immediately. Same privilege rule as [`Request::ApproveClient`].
     RevokeClient { fingerprint: String },
+
+    // ── Bookmark CRUD (spec stories 11–13; ticket 06) ────────────────────
+    // All management writes require an unlocked vault and the `full`
+    // capability; the core is the sole writer (write-through to disk).
+    /// Create a bookmark (active). `title` must be globally unique
+    /// (active + archived, DESIGN.md §4) or the request is rejected with
+    /// `duplicate` — manual paths never dedup silently.
+    CreateBookmark {
+        title: String,
+        #[serde(default)]
+        remarks: String,
+        #[serde(default)]
+        tags: Vec<TagInput>,
+        #[serde(default)]
+        linked_infos: Vec<LinkedInfoInput>,
+        #[serde(default)]
+        urls: Vec<UrlRule>,
+    },
+    /// Replace a bookmark's metadata (title/remarks/tags/linkedInfos/urls)
+    /// in full. Title uniqueness is re-checked excluding the bookmark
+    /// itself. Records, accounts and status are untouched.
+    UpdateBookmark {
+        bookmark_id: String,
+        title: String,
+        #[serde(default)]
+        remarks: String,
+        #[serde(default)]
+        tags: Vec<TagInput>,
+        #[serde(default)]
+        linked_infos: Vec<LinkedInfoInput>,
+        #[serde(default)]
+        urls: Vec<UrlRule>,
+    },
+    /// Archive / unarchive a bookmark (spec story 11). The title stays
+    /// reserved while archived (uniqueness covers active + archived).
+    SetBookmarkStatus {
+        bookmark_id: String,
+        status: BookmarkStatus,
+    },
+    /// Physically delete a bookmark with all its records (no tombstones,
+    /// ADR-0002).
+    DeleteBookmark { bookmark_id: String },
+    /// Create a record in a bookmark. `name` must be unique within the
+    /// bookmark (`duplicate` otherwise). Secret contents / ssh private
+    /// keys arrive as plaintext over the encrypted channel; the core
+    /// encrypts them into `$enc` envelopes before persisting.
+    CreateRecord {
+        bookmark_id: String,
+        record: RecordInput,
+    },
+    /// Replace a record identified by `name` (rename = a `record` whose
+    /// name differs; uniqueness re-checked excluding the record itself).
+    /// Encrypted fields are re-encrypted with a fresh nonce.
+    UpdateRecord {
+        bookmark_id: String,
+        name: String,
+        record: RecordInput,
+    },
+    /// Physically delete a record (no tombstones, ADR-0002).
+    DeleteRecord { bookmark_id: String, name: String },
+    /// Set a secret/ssh-key record's socketExposure 三态开关 (spec story
+    /// 15): ⛔ deny (default) / 🔔 ask / ✅ allow whitelisted client
+    /// fingerprints. Rejected with `invalid-request` on `note` records.
+    SetSocketExposure {
+        bookmark_id: String,
+        name: String,
+        exposure: SocketExposure,
+    },
+}
+
+/// A tag as the management UI submits it: `id` absent = create a new
+/// global tag (the core assigns the id); `id` present = reuse/upsert the
+/// global `tags` entry and reference it from the bookmark.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+/// A linked info as the management UI submits it; same id semantics as
+/// [`TagInput`]. `value` stays plaintext (DESIGN.md §5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedInfoInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// A record as submitted by the management UI (plaintext over the
+/// encrypted channel; the core encrypts the ciphertext fields). The
+/// `template` tag matches the vault.json model tags.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "template", rename_all = "kebab-case")]
+pub enum RecordInput {
+    /// `note`: content stored plaintext.
+    Note { name: String, content: String },
+    /// `secret`: content stored as an `$enc` envelope.
+    Secret {
+        name: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socket_exposure: Option<SocketExposure>,
+    },
+    /// `ssh-key`: private key encrypted, public key + comment plaintext.
+    SshKey {
+        name: String,
+        private_key: String,
+        public_key: String,
+        #[serde(default)]
+        comment: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socket_exposure: Option<SocketExposure>,
+    },
+}
+
+impl RecordInput {
+    /// The record name (unique within its bookmark).
+    pub fn name(&self) -> &str {
+        match self {
+            RecordInput::Note { name, .. }
+            | RecordInput::Secret { name, .. }
+            | RecordInput::SshKey { name, .. } => name,
+        }
+    }
 }
 
 /// Core → client responses (encrypted).
@@ -107,18 +237,70 @@ pub enum Response {
     Secret { reference: String, content: String },
     /// `list` succeeded; the vault's plaintext metadata (`full` only).
     List { bookmarks: Vec<ListBookmark> },
+    /// `create-bookmark` succeeded; the new bookmark's immutable id.
+    BookmarkCreated { bookmark_id: String },
+    /// `create-record` succeeded; the record's 条目引用.
+    RecordCreated { reference: String },
     /// The request was rejected or failed.
     Error { code: ErrorCode, message: String },
 }
 
 /// One bookmark in a [`Response::List`]: plaintext metadata only
-/// (DESIGN.md §5 — titles and record names are deliberately plaintext).
+/// (DESIGN.md §5 — titles/URLs/tags/remarks are deliberately plaintext
+/// and stay listable/searchable while locked, §7.4). Ciphertext fields
+/// (account passwords, secret contents, ssh private keys) never appear
+/// here; fetch them with `get` on an unlocked vault.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ListBookmark {
     pub bookmark_id: String,
     pub title: String,
-    /// Record names (the 条目引用 is `<bookmark_id>/<record name>`).
-    pub records: Vec<String>,
+    #[serde(default)]
+    pub remarks: String,
+    pub status: BookmarkStatus,
+    /// Resolved global tags referenced by this bookmark.
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+    /// Resolved global linked infos referenced by this bookmark.
+    #[serde(default)]
+    pub linked_infos: Vec<LinkedInfo>,
+    #[serde(default)]
+    pub urls: Vec<UrlRule>,
+    /// Account usernames (passwords are ciphertext and never listed).
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    /// Record metadata (names, templates, socketExposure).
+    pub records: Vec<ListRecord>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub last_used_at: u64,
+}
+
+/// One record in a [`ListBookmark`]: metadata only, never content.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ListRecord {
+    pub name: String,
+    pub template: RecordTemplate,
+    /// Present on `secret`/`ssh-key` records (absent = default ⛔).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_exposure: Option<SocketExposure>,
+    /// `ssh-key` only: the plaintext public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// `ssh-key` only: the plaintext comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// The record template tag, mirrored from the model's `template` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordTemplate {
+    Note,
+    Secret,
+    SshKey,
 }
 
 /// Runtime vault state, as reported by [`Response::Status`].
@@ -279,8 +461,78 @@ mod tests {
     }
 
     #[test]
-    fn hello_frame_is_dollar_peer_hello() {
-        let json = serde_json::to_value(HandshakeFrame::PeerHello {
+    fn crud_request_tags_are_kebab_case() {
+        let json = serde_json::to_value(Request::CreateBookmark {
+            title: "email".into(),
+            remarks: String::new(),
+            tags: vec![TagInput {
+                id: None,
+                name: "work".into(),
+                color: "blue".into(),
+            }],
+            linked_infos: vec![],
+            urls: vec![UrlRule {
+                url: "https://mail.example.com".into(),
+                match_: crate::model::MatchRule::Host,
+            }],
+        })
+        .unwrap();
+        assert_eq!(json["op"], "create-bookmark");
+        assert_eq!(json["tags"][0]["name"], "work");
+        // New tag: no id on the wire.
+        assert!(json["tags"][0].get("id").is_none());
+        assert_eq!(json["urls"][0]["match"], "host");
+
+        let json = serde_json::to_value(Request::SetSocketExposure {
+            bookmark_id: "id".into(),
+            name: "api-key".into(),
+            exposure: SocketExposure::allow(vec!["fp1".into(), "fp2".into()]),
+        })
+        .unwrap();
+        assert_eq!(json["op"], "set-socket-exposure");
+        assert_eq!(json["exposure"]["mode"], "allow");
+        assert_eq!(json["exposure"]["clients"][1], "fp2");
+    }
+
+    #[test]
+    fn record_input_template_tags_match_the_model() {
+        let json = serde_json::to_value(RecordInput::SshKey {
+            name: "deploy".into(),
+            private_key: "PRIVATE".into(),
+            public_key: "ssh-ed25519 AAAA".into(),
+            comment: String::new(),
+            socket_exposure: None,
+        })
+        .unwrap();
+        assert_eq!(json["template"], "ssh-key");
+        // No exposure on the wire means the model default (⛔).
+        assert!(json.get("socket_exposure").is_none());
+        let json = serde_json::to_value(RecordInput::Note {
+            name: "n".into(),
+            content: "c".into(),
+        })
+        .unwrap();
+        assert_eq!(json["template"], "note");
+    }
+
+    #[test]
+    fn list_record_omits_absent_optional_fields() {
+        let r = ListRecord {
+            name: "api-key".into(),
+            template: RecordTemplate::Secret,
+            socket_exposure: None,
+            public_key: None,
+            comment: None,
+        };
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["template"], "secret");
+        assert!(json.get("socket_exposure").is_none());
+        assert!(json.get("public_key").is_none());
+        assert!(json.get("comment").is_none());
+    }
+
+    #[test]
+    fn hello_frame_is_dollar_peer_hello() {        let json = serde_json::to_value(HandshakeFrame::PeerHello {
             pid: 42,
             identity: "aWQ=".into(),
             ephemeral: "ZXBo".into(),

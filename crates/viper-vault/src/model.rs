@@ -177,6 +177,28 @@ impl From<KdfParams> for KdfHeader {
     }
 }
 
+/// Deduplicate a wanted name against the `used` set by appending
+/// `" (2)"`, `" (3)"`, … (spec story 13: automatic paths — import, save
+/// interception — dedup with numeric suffixes, never block). The chosen
+/// name is inserted into `used`.
+///
+/// Manual paths (extension CRUD) do NOT use this: they enforce uniqueness
+/// strictly and surface `duplicate` errors to the user.
+pub fn dedup(want: &str, used: &mut std::collections::HashSet<String>) -> String {
+    if !used.contains(want) {
+        used.insert(want.to_string());
+        return want.to_string();
+    }
+    for n in 2u32.. {
+        let candidate = format!("{want} ({n})");
+        if !used.contains(&candidate) {
+            used.insert(candidate.clone());
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 /// A Bookmark (GLOSSARY): one aggregate of secrets. `title` is globally
 /// unique but mutable; `id` is immutable and anchors every internal
 /// reference (条目引用 = `<bookmark-id>/<record-name>`).
@@ -400,4 +422,24 @@ pub struct LinkedInfo {
     pub id: String,
     pub name: String,
     pub value: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spec story 13: automatic paths (import, save interception) dedup
+    /// clashing titles/record names with numeric suffixes, never blocking.
+    #[test]
+    fn dedup_appends_numeric_suffixes() {
+        let mut used = std::collections::HashSet::new();
+        assert_eq!(dedup("email", &mut used), "email");
+        assert_eq!(dedup("email", &mut used), "email (2)");
+        assert_eq!(dedup("email", &mut used), "email (3)");
+        // A suffix that itself collides is skipped.
+        used.insert("email (4)".to_string());
+        assert_eq!(dedup("email", &mut used), "email (5)");
+        // Independent names are untouched.
+        assert_eq!(dedup("bank", &mut used), "bank");
+    }
 }

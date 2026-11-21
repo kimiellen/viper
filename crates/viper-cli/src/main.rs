@@ -102,8 +102,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
             println!("{state:?}");
             Ok(())
         }
-        Response::PutSecret { reference } => {
+        Response::PutSecret { reference } | Response::RecordCreated { reference } => {
             println!("{reference}");
+            Ok(())
+        }
+        Response::BookmarkCreated { bookmark_id } => {
+            println!("{bookmark_id}");
             Ok(())
         }
         Response::List { bookmarks } => {
@@ -112,7 +116,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     println!("{}\t{}", b.bookmark_id, b.title);
                 }
                 for r in b.records {
-                    println!("{}/{r}\t{}", b.bookmark_id, b.title);
+                    println!("{}/{}\t{}", b.bookmark_id, r.name, b.title);
                 }
             }
             Ok(())

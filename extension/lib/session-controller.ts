@@ -1,5 +1,5 @@
 import type { ViperClient } from './client';
-import type { Response, VaultState } from './protocol';
+import type { Request, Response, VaultState } from './protocol';
 
 /** The slice of `chrome.idle` the background wires up (injectable for tests). */
 export interface IdleLike {
@@ -79,6 +79,12 @@ export class SessionController {
   /** Plaintext metadata; readable while locked (§7.4). */
   list(): Promise<Response> {
     return this.run(() => this.client.list());
+  }
+
+  /** Passthrough for ops with no controller-side state to track (CRUD,
+   *  get, exposure edits — ticket 06). The core owns all policy. */
+  call(request: Request): Promise<Response> {
+    return this.run(() => this.client.call(request));
   }
 
   /** Test hook: settle all queued operations. */

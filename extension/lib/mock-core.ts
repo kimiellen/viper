@@ -1,5 +1,38 @@
-import type { ListBookmark, Request, Response, VaultState } from './protocol';
+import type {
+  BookmarkStatus,
+  ListBookmark,
+  RecordInput,
+  Request,
+  Response,
+  SocketExposure,
+  VaultState,
+} from './protocol';
 import type { MessageChannel } from './client';
+
+interface MockRecord {
+  name: string;
+  template: 'note' | 'secret' | 'ssh-key';
+  /** The served payload: note content / secret content / ssh private key. */
+  content: string;
+  socketExposure?: SocketExposure;
+  publicKey?: string;
+  comment?: string;
+}
+
+interface MockBookmark {
+  bookmark_id: string;
+  title: string;
+  remarks: string;
+  status: BookmarkStatus;
+  tags: Array<{ id: string; name: string; color: string }>;
+  linked_infos: Array<{ id: string; name: string; value: string }>;
+  urls: Array<{ url: string; match: 'host' | 'exact' | 'prefix' }>;
+  accounts: string[];
+  records: MockRecord[];
+  created_at: number;
+  updated_at: number;
+  last_used_at: number;
+}
 
 /**
  * Protocol mock of the core for contract tests (spec §Testing Decisions —
@@ -11,8 +44,13 @@ import type { MessageChannel } from './client';
  *   approve`);
  * - unlock model (manual): create on first run, unlock verifies the
  *   password, lock zeroes keys;
- * - locked state: plaintext metadata stays readable (list), secret
- *   fetches are rejected with a clear `locked` code.
+ * - locked state: plaintext metadata stays listable/searchable (list),
+ *   secret fetches and every write are rejected with a clear `locked`
+ *   code (§7.4);
+ * - uniqueness (DESIGN.md §4): bookmark titles are globally unique
+ *   (active + archived), record names unique per bookmark; manual paths
+ *   reject with `duplicate`, never dedup silently;
+ * - socketExposure 三态开关: secret/ssh-key only, ⛔ default.
  *
  * This is a test double, not a second implementation of the core: it
  * exists so contract tests can assert externally observable behavior at
@@ -21,13 +59,11 @@ import type { MessageChannel } from './client';
 export class MockCore {
   private state: VaultState;
   private password: string | null = null;
-  private bookmarks: Array<{
-    bookmark_id: string;
-    title: string;
-    records: Array<{ name: string; content: string }>;
-  }> = [];
+  private bookmarks: MockBookmark[] = [];
   private paired: boolean;
   private nextId = 1;
+  private nextTagId = 1;
+  private now = 1_700_000_000_000;
 
   constructor(opts: { paired?: boolean; vault?: { password: string } } = {}) {
     this.paired = opts.paired ?? false;
@@ -47,6 +83,60 @@ export class MockCore {
   /** The out-of-band deploy step (`viper-cli pairing approve <fp>`). */
   approveShimOutOfBand(): void {
     this.paired = true;
+  }
+
+  private newId(): string {
+    return `00000000-0000-4000-8000-${String(this.nextId++).padStart(12, '0')}`;
+  }
+
+  private lockedOrNoVault(): Response | null {
+    if (this.state === 'locked') {
+      return { result: 'error', code: 'locked', message: 'vault is locked; unlock first' };
+    }
+    if (this.state !== 'unlocked') {
+      return { result: 'error', code: 'no-vault', message: 'no vault exists; create one first' };
+    }
+    return null;
+  }
+
+  private listBookmarks(): ListBookmark[] {
+    return this.bookmarks.map((b) => ({
+      bookmark_id: b.bookmark_id,
+      title: b.title,
+      remarks: b.remarks,
+      status: b.status,
+      tags: b.tags.map((t) => ({ ...t })),
+      linked_infos: b.linked_infos.map((l) => ({ ...l })),
+      urls: b.urls.map((u) => ({ ...u })),
+      accounts: [...b.accounts],
+      records: b.records.map((r) => ({
+        name: r.name,
+        template: r.template,
+        ...(r.template === 'note'
+          ? {}
+          : {
+              socket_exposure: r.socketExposure ?? { mode: 'deny' as const },
+            }),
+        ...(r.template === 'ssh-key'
+          ? { public_key: r.publicKey, comment: r.comment }
+          : {}),
+      })),
+      created_at: b.created_at,
+      updated_at: b.updated_at,
+      last_used_at: b.last_used_at,
+    }));
+  }
+
+  private resolveTags(
+    inputs: Array<{ id?: string; name: string; color?: string }>,
+  ): MockBookmark['tags'] {
+    return inputs.map((t) => ({ id: t.id ?? `tag-${this.nextTagId++}`, name: t.name, color: t.color ?? '' }));
+  }
+
+  private resolveLinkedInfos(
+    inputs: Array<{ id?: string; name: string; value?: string }>,
+  ): MockBookmark['linked_infos'] {
+    return inputs.map((l) => ({ id: l.id ?? `li-${this.nextTagId++}`, name: l.name, value: l.value ?? '' }));
   }
 
   private handle(request: Request): Response {
@@ -92,51 +182,51 @@ export class MockCore {
           return { result: 'error', code: 'no-vault', message: 'no vault exists; create one first' };
         }
         // §7.4: plaintext metadata is readable while locked.
-        return {
-          result: 'list',
-          bookmarks: this.bookmarks.map(
-            (b): ListBookmark => ({
-              bookmark_id: b.bookmark_id,
-              title: b.title,
-              records: b.records.map((r) => r.name),
-            }),
-          ),
-        };
+        return { result: 'list', bookmarks: this.listBookmarks() };
       case 'put-secret': {
-        if (this.state === 'locked') {
-          return { result: 'error', code: 'locked', message: 'vault is locked; unlock first' };
-        }
-        if (this.state !== 'unlocked') {
-          return { result: 'error', code: 'no-vault', message: 'no vault exists; create one first' };
-        }
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
         let bookmark = this.bookmarks.find((b) => b.title === request.bookmark_title);
         if (!bookmark) {
           bookmark = {
-            bookmark_id: `00000000-0000-4000-8000-${String(this.nextId++).padStart(12, '0')}`,
+            bookmark_id: this.newId(),
             title: request.bookmark_title,
+            remarks: '',
+            status: 'active',
+            tags: [],
+            linked_infos: [],
+            urls: [],
+            accounts: [],
             records: [],
+            created_at: this.now,
+            updated_at: this.now,
+            last_used_at: this.now,
           };
           this.bookmarks.push(bookmark);
         }
         if (bookmark.records.some((r) => r.name === request.record_name)) {
           return { result: 'error', code: 'duplicate', message: 'duplicate record name' };
         }
-        bookmark.records.push({ name: request.record_name, content: request.content });
+        bookmark.records.push({
+          name: request.record_name,
+          template: 'secret',
+          content: request.content,
+        });
         return {
           result: 'put-secret',
           reference: `${bookmark.bookmark_id}/${request.record_name}`,
         };
       }
       case 'get': {
-        if (this.state === 'locked') {
-          return {
-            result: 'error',
-            code: 'locked',
-            message: `vault is locked; cannot fetch ${request.reference}`,
-          };
-        }
-        if (this.state !== 'unlocked') {
-          return { result: 'error', code: 'no-vault', message: 'no vault exists; create one first' };
+        const blocked = this.lockedOrNoVault();
+        if (blocked) {
+          return this.state === 'locked'
+            ? {
+                result: 'error',
+                code: 'locked',
+                message: `vault is locked; cannot fetch ${request.reference}`,
+              }
+            : blocked;
         }
         const slash = request.reference.indexOf('/');
         const bookmark = this.bookmarks.find(
@@ -150,8 +240,199 @@ export class MockCore {
         }
         return { result: 'secret', reference: request.reference, content: record.content };
       }
+      case 'create-bookmark': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const title = request.title;
+        if (!title) {
+          return { result: 'error', code: 'invalid-request', message: 'title must be non-empty' };
+        }
+        // Global title uniqueness (active + archived, DESIGN.md §4).
+        if (this.bookmarks.some((b) => b.title === title)) {
+          return { result: 'error', code: 'duplicate', message: `title ${title} already exists` };
+        }
+        const bookmark: MockBookmark = {
+          bookmark_id: this.newId(),
+          title,
+          remarks: request.remarks ?? '',
+          status: 'active',
+          tags: this.resolveTags(request.tags ?? []),
+          linked_infos: this.resolveLinkedInfos(request.linked_infos ?? []),
+          urls: (request.urls ?? []).map((u) => ({ ...u })),
+          accounts: [],
+          records: [],
+          created_at: this.now,
+          updated_at: this.now,
+          last_used_at: this.now,
+        };
+        this.bookmarks.push(bookmark);
+        return { result: 'bookmark-created', bookmark_id: bookmark.bookmark_id };
+      }
+      case 'update-bookmark': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        if (!request.title) {
+          return { result: 'error', code: 'invalid-request', message: 'title must be non-empty' };
+        }
+        // Uniqueness excluding the bookmark itself.
+        if (
+          this.bookmarks.some(
+            (b) => b.title === request.title && b.bookmark_id !== request.bookmark_id,
+          )
+        ) {
+          return {
+            result: 'error',
+            code: 'duplicate',
+            message: `title ${request.title} already exists`,
+          };
+        }
+        bookmark.title = request.title;
+        bookmark.remarks = request.remarks ?? '';
+        bookmark.tags = this.resolveTags(request.tags ?? []);
+        bookmark.linked_infos = this.resolveLinkedInfos(request.linked_infos ?? []);
+        bookmark.urls = (request.urls ?? []).map((u) => ({ ...u }));
+        bookmark.updated_at = ++this.now;
+        return { result: 'ok' };
+      }
+      case 'set-bookmark-status': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        bookmark.status = request.status;
+        bookmark.updated_at = ++this.now;
+        return { result: 'ok' };
+      }
+      case 'delete-bookmark': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const before = this.bookmarks.length;
+        this.bookmarks = this.bookmarks.filter((b) => b.bookmark_id !== request.bookmark_id);
+        if (this.bookmarks.length === before) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        return { result: 'ok' };
+      }
+      case 'create-record': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        if (!request.record.name) {
+          return {
+            result: 'error',
+            code: 'invalid-request',
+            message: 'record name must be non-empty',
+          };
+        }
+        if (bookmark.records.some((r) => r.name === request.record.name)) {
+          return { result: 'error', code: 'duplicate', message: 'duplicate record name' };
+        }
+        bookmark.records.push(this.buildRecord(request.record));
+        bookmark.updated_at = ++this.now;
+        return {
+          result: 'record-created',
+          reference: `${bookmark.bookmark_id}/${request.record.name}`,
+        };
+      }
+      case 'update-record': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        const index = bookmark.records.findIndex((r) => r.name === request.name);
+        if (index < 0) {
+          return { result: 'error', code: 'not-found', message: 'no such record' };
+        }
+        if (
+          request.record.name !== request.name &&
+          bookmark.records.some((r) => r.name === request.record.name)
+        ) {
+          return { result: 'error', code: 'duplicate', message: 'duplicate record name' };
+        }
+        bookmark.records[index] = this.buildRecord(request.record);
+        bookmark.updated_at = ++this.now;
+        return { result: 'ok' };
+      }
+      case 'delete-record': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        const before = bookmark.records.length;
+        bookmark.records = bookmark.records.filter((r) => r.name !== request.name);
+        if (bookmark.records.length === before) {
+          return { result: 'error', code: 'not-found', message: 'no such record' };
+        }
+        bookmark.updated_at = ++this.now;
+        return { result: 'ok' };
+      }
+      case 'set-socket-exposure': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        const record = bookmark?.records.find((r) => r.name === request.name);
+        if (!bookmark || !record) {
+          return { result: 'error', code: 'not-found', message: 'no such record' };
+        }
+        if (record.template === 'note') {
+          return {
+            result: 'error',
+            code: 'invalid-request',
+            message: 'socketExposure applies to secret/ssh-key records only, not notes',
+          };
+        }
+        if (request.exposure.mode === 'allow' && (request.exposure.clients ?? []).length === 0) {
+          return {
+            result: 'error',
+            code: 'invalid-request',
+            message: 'allow requires a non-empty client whitelist',
+          };
+        }
+        record.socketExposure = {
+          mode: request.exposure.mode,
+          clients: request.exposure.clients ?? [],
+        };
+        bookmark.updated_at = ++this.now;
+        return { result: 'ok' };
+      }
       default:
         return { result: 'error', code: 'invalid-request', message: 'unsupported by the mock' };
+    }
+  }
+
+  private buildRecord(input: RecordInput): MockRecord {
+    switch (input.template) {
+      case 'note':
+        return { name: input.name, template: 'note', content: input.content };
+      case 'secret':
+        return {
+          name: input.name,
+          template: 'secret',
+          content: input.content,
+          socketExposure: input.socket_exposure ?? { mode: 'deny' },
+        };
+      case 'ssh-key':
+        return {
+          name: input.name,
+          template: 'ssh-key',
+          content: input.private_key,
+          publicKey: input.public_key,
+          comment: input.comment ?? '',
+          socketExposure: input.socket_exposure ?? { mode: 'deny' },
+        };
     }
   }
 }
