@@ -1,54 +1,74 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <title>viper settings</title>
     <style>
-      body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 40rem; }
-      fieldset { border: 1px solid #ccc; border-radius: 6px; padding: 1rem; }
-      legend { font-weight: 600; }
-      label { display: block; margin-bottom: 0.5rem; }
-      input[type='text'] { width: 100%; box-sizing: border-box; }
-      button { margin: 0.25rem 0.25rem 0.25rem 0; }
-      button:disabled { opacity: 0.5; cursor: not-allowed; }
-      #git-error { color: #b00020; white-space: pre-wrap; }
-      #git-output { background: #111; color: #eee; padding: 0.75rem; border-radius: 6px; white-space: pre-wrap; }
-      .hint { color: #666; font-size: 0.85rem; }
+      body { padding: var(--space-8); max-width: 46rem; overflow: auto; }
+      h1 { margin: 0 0 var(--space-4); font-size: var(--text-2xl); font-weight: var(--weight-semibold); }
+      .card {
+        display: flex; flex-direction: column; gap: var(--space-3);
+        padding: var(--space-4);
+        background: var(--bg-raised); border: 1px solid var(--border);
+        border-radius: var(--radius-lg); box-shadow: var(--shadow-sm);
+      }
+      .card h2 { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-semibold); }
+      .field { display: grid; gap: var(--space-1); }
+      .field > label { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--fg-secondary); }
+      .btn-row { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+      .hr { height: 1px; background: var(--border); border: none; margin: 0; }
+      #git-error { color: var(--danger); font-size: var(--text-sm); white-space: pre-wrap; margin: 0; }
+      #git-output {
+        margin: 0; padding: var(--space-3); min-height: 3em;
+        background: var(--bg); color: var(--fg-secondary);
+        border: 1px solid var(--border); border-radius: var(--radius-md);
+        font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre-wrap;
+      }
+      .hint { color: var(--fg-muted); font-size: var(--text-sm); margin: 0; }
     </style>
   </head>
   <body>
-    <h1>viper settings</h1>
+    <h1>viper 设置</h1>
 
     <!--
       Manual git sync (ADR-0002, spec stories 31–35): every button is a
       thin wrapper around one git command executed by the core in the
       data directory. No automation anywhere; git is entirely optional.
     -->
-    <fieldset>
-      <legend>Git sync (fully manual)</legend>
+    <div class="card">
+      <h2>Git 同步（全手动）</h2>
       <p class="hint">
-        Git is optional — the vault works fully without it. viper never
-        commits, pulls, pushes, or merges on its own; divergence and
-        conflicts are yours to resolve.
+        Git 完全可选——没有它保管库也能完整工作。viper 从不自动
+        commit / pull / push / merge；分叉与冲突由你自行解决。
       </p>
 
-      <button id="git-init-btn" type="button">初始化本地仓库 (git init -b main)</button>
+      <div class="btn-row">
+        <button id="git-init-btn" class="btn btn-ghost btn-sm" type="button">初始化本地仓库 (git init -b main)</button>
+      </div>
 
-      <label for="git-remote">Remote address (git remote add origin …)</label>
-      <input id="git-remote" type="text" placeholder="git@gitea.local:me/vault.git" />
-      <button id="git-save-remote-btn" type="button">Save remote</button>
+      <div class="field">
+        <label for="git-remote">远端地址 (git remote add origin …)</label>
+        <input id="git-remote" class="input mono" type="text" placeholder="git@gitea.local:me/vault.git" />
+      </div>
+      <div class="btn-row">
+        <button id="git-save-remote-btn" class="btn btn-ghost btn-sm" type="button">保存远端</button>
+      </div>
 
-      <hr />
+      <hr class="hr" />
 
-      <label for="git-commit-message">Commit message</label>
-      <input id="git-commit-message" type="text" placeholder="add gmail entry" />
-      <button id="git-commit-btn" type="button">本地提交</button>
-      <button id="git-pull-btn" type="button">拉取 (git pull)</button>
-      <button id="git-push-btn" type="button">推送 (git push)</button>
+      <div class="field">
+        <label for="git-commit-message">提交信息</label>
+        <input id="git-commit-message" class="input" type="text" placeholder="add gmail entry" />
+      </div>
+      <div class="btn-row">
+        <button id="git-commit-btn" class="btn btn-primary btn-sm" type="button">本地提交</button>
+        <button id="git-pull-btn" class="btn btn-ghost btn-sm" type="button">拉取 (git pull)</button>
+        <button id="git-push-btn" class="btn btn-ghost btn-sm" type="button">推送 (git push)</button>
+      </div>
 
       <p id="git-error" role="alert"></p>
       <pre id="git-output" aria-live="polite"></pre>
-    </fieldset>
+    </div>
 
     <script type="module" src="./main.ts"></script>
   </body>

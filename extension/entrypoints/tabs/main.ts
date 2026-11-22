@@ -1,6 +1,9 @@
 import { browser } from 'wxt/browser';
 
+import '../../lib/ui/base.css';
+
 import { TabSnapshots } from '../../lib/tabs';
+import { applyTheme, loadPrefs } from '../../lib/ui/prefs';
 
 /**
  * Tab group snapshots page (ticket 09; spec story 18): save / list /
@@ -32,11 +35,16 @@ async function refresh(): Promise<void> {
   for (const snapshot of snapshots) {
     const item = document.createElement('li');
     const when = new Date(snapshot.createdAt).toLocaleString();
-    item.append(
-      `${snapshot.name} — ${snapshot.groupCount} groups, ${snapshot.tabCount} tabs (${when})`,
-    );
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = `${snapshot.name} — ${snapshot.groupCount} groups, ${snapshot.tabCount} tabs (${when})`;
+    item.append(meta);
+
+    const actions = document.createElement('span');
+    actions.className = 'actions';
 
     const restore = document.createElement('button');
+    restore.className = 'btn btn-primary btn-sm';
     restore.textContent = 'Restore';
     restore.onclick = async () => {
       const { tabsCreated, groupsCreated } = await store.restore(snapshot.id);
@@ -44,6 +52,7 @@ async function refresh(): Promise<void> {
     };
 
     const rename = document.createElement('button');
+    rename.className = 'btn btn-ghost btn-sm';
     rename.textContent = 'Rename';
     rename.onclick = async () => {
       const name = window.prompt('New snapshot name', snapshot.name);
@@ -54,18 +63,22 @@ async function refresh(): Promise<void> {
     };
 
     const del = document.createElement('button');
+    del.className = 'btn btn-ghost btn-sm';
+    del.style.color = 'var(--danger)';
     del.textContent = 'Delete';
     del.onclick = async () => {
       await store.delete(snapshot.id);
       await refresh();
     };
 
-    item.append(restore, rename, del);
+    actions.append(restore, rename, del);
+    item.append(actions);
     list.appendChild(item);
   }
   if (snapshots.length === 0) {
     const empty = document.createElement('li');
-    empty.textContent = 'No snapshots yet.';
+    empty.className = 'empty-row';
+    empty.textContent = '还没有快照。';
     list.appendChild(empty);
   }
 }
@@ -83,4 +96,5 @@ el<HTMLButtonElement>('save').onclick = async () => {
   await refresh();
 };
 
+void loadPrefs().then((prefs) => applyTheme(prefs.theme));
 void refresh();

@@ -1,10 +1,13 @@
 import { browser } from 'wxt/browser';
 
+import '../../lib/ui/base.css';
+
 import { ViperClient } from '../../lib/client';
 import type { MessageChannel } from '../../lib/client';
 import { GitSettingsModel, type GitSettingsView } from '../../lib/git-settings';
 import type { Request, Response } from '../../lib/protocol';
 import { SessionController } from '../../lib/session-controller';
+import { applyTheme, loadPrefs } from '../../lib/ui/prefs';
 
 /**
  * Options page (ticket 10; spec stories 31–35; ADR-0002): the manual
@@ -81,4 +84,5 @@ button('git-commit-btn').addEventListener('click', () => {
 button('git-pull-btn').addEventListener('click', () => void model.pull());
 button('git-push-btn').addEventListener('click', () => void model.push());
 
+void loadPrefs().then((prefs) => applyTheme(prefs.theme));
 void model.refresh();

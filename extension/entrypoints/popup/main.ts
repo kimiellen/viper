@@ -1,10 +1,13 @@
 import { browser } from 'wxt/browser';
 
+import '../../lib/ui/base.css';
+
 import { ViperClient } from '../../lib/client';
 import type { MessageChannel } from '../../lib/client';
 import { PopupModel, type UiMode, type View } from '../../lib/popup-model';
 import type { ListBookmark, Request, Response } from '../../lib/protocol';
 import { SessionController } from '../../lib/session-controller';
+import { applyTheme, loadPrefs } from '../../lib/ui/prefs';
 
 /**
  * Popup (MV3 action): the management UI for ticket 05 — first-run master
@@ -81,5 +84,10 @@ document.getElementById('unlock-btn')!.addEventListener('click', () => {
 document.getElementById('lock-btn')!.addEventListener('click', () => {
   void model.lock();
 });
+document.getElementById('manage-btn')!.addEventListener('click', () => {
+  void browser.tabs.create({ url: browser.runtime.getURL('/manage.html') });
+  window.close();
+});
 
+void loadPrefs().then((prefs) => applyTheme(prefs.theme));
 void model.init();

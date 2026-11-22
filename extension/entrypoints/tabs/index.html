@@ -1,32 +1,32 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <title>viper — tab group snapshots</title>
+    <title>viper — 标签组快照</title>
     <style>
-      body {
-        font-family: system-ui, sans-serif;
-        max-width: 640px;
-        margin: 2rem auto;
-        padding: 0 1rem;
+      body { padding: var(--space-8); max-width: 44rem; margin: 0 auto; overflow: auto; }
+      h1 { margin: 0 0 var(--space-4); font-size: var(--text-2xl); font-weight: var(--weight-semibold); }
+      .save-row { display: flex; gap: var(--space-2); margin-bottom: var(--space-4); }
+      .save-row .input { flex: 1; min-width: 0; }
+      #status { color: var(--fg-muted); font-size: var(--text-sm); margin: 0 0 var(--space-3); }
+      #snapshot-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
+      #snapshot-list li {
+        display: flex; align-items: center; justify-content: space-between; gap: var(--space-2);
+        padding: var(--space-2) var(--space-3);
+        background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md);
+        font-size: var(--text-sm);
       }
-      li {
-        margin: 0.5rem 0;
-      }
-      button {
-        margin-left: 0.5rem;
-      }
-      #status {
-        color: #666;
-      }
+      #snapshot-list li .meta { flex: 1; min-width: 0; color: var(--fg-secondary); }
+      #snapshot-list li .actions { display: flex; gap: var(--space-1); flex-shrink: 0; }
+      #snapshot-list li.empty-row { justify-content: center; color: var(--fg-muted); background: none; border: none; }
     </style>
   </head>
   <body>
-    <h1>Tab group snapshots</h1>
+    <h1>标签组快照</h1>
     <p id="status"></p>
-    <div>
-      <input id="snapshot-name" type="text" placeholder="snapshot name (optional)" />
-      <button id="save">Save current window</button>
+    <div class="save-row">
+      <input id="snapshot-name" class="input" type="text" placeholder="快照名称（可空）" />
+      <button id="save" class="btn btn-primary">保存当前窗口</button>
     </div>
     <ul id="snapshot-list"></ul>
     <script type="module" src="./main.ts"></script>
