@@ -146,8 +146,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
             println!("{bookmark_id}\t{title}\t{username}\tupdated:{updated}");
             Ok(())
         }
-        // The cli has no git subcommands (the buttons live in the
-        // extension); the arms exist only for exhaustiveness.
+        // The cli has no export subcommand (plaintext export lives in the
+        // extension, spec story 36); the arm exists for exhaustiveness.
+        Response::Exported { json, .. } => {
+            print!("{json}");
+            Ok(())
+        }
         Response::GitStatus { initialized, remote } => {
             println!("initialized: {initialized}");
             println!("remote: {}", remote.as_deref().unwrap_or("(none)"));

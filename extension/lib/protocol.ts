@@ -108,7 +108,19 @@ export type Request =
       match: MatchRule;
       username: string;
       password: string;
-    };
+    }
+  // ── Plaintext export / import + 恢复合同 (spec stories 30, 36–39;
+  // ADR-0001; ticket 11). Management ops: unlocked vault + `full`
+  // capability; all three are audited by the core. ─────────────────────
+  /** Export the whole vault as deliberately-unencrypted JSON (ADR-0001). */
+  | { op: 'export-plaintext' }
+  /** Import a plaintext export document: fully validated first (iron
+   *  rule 3 — zero bytes on any error), then re-encrypted under the
+   *  current key and atomically written. */
+  | { op: 'import-plaintext'; json: string }
+  /** Clear local vault data (password-change step 1: clear → create →
+   *  import). Works from any state; pairing/audit are NOT touched. */
+  | { op: 'destroy-vault' };
 
 /** Bookmark lifecycle state (mirrors model::BookmarkStatus). */
 export type BookmarkStatus = 'active' | 'archived';
@@ -230,6 +242,10 @@ export type Response =
   /** `save-login` succeeded: the target bookmark + effective (possibly
    *  deduped) title; `updated` = an existing account's password changed. */
   | { result: 'login-saved'; bookmark_id: string; title: string; username: string; updated: boolean }
+  /** `export-plaintext` succeeded: the whole vault as one
+   *  deliberately-unencrypted JSON document; `exported_at` (epoch ms)
+   *  feeds the export-age reminder (story 37). */
+  | { result: 'exported'; json: string; exported_at: number }
   | { result: 'error'; code: ErrorCode; message: string };
 
 /** A decrypted login credential as served by `accounts` (plaintext over

@@ -51,8 +51,29 @@ mgdgbfpckiemlhclijojndhehpiihndk
 Never load the extension with a different ID — the shim manifest will
 refuse the connection.
 
-## Native messaging manifest
+## Plaintext backup & the recovery contract (ticket 11)
 
+The manage page's **Plaintext backup** panel implements spec stories
+36–38 and ADR-0001:
+
+- **Export plaintext backup** (unlocked only): the core decrypts every
+  `$enc` field and returns the whole vault as deliberately-unencrypted
+  JSON (`app: "viper"`, `version: 1`); the page downloads it. The data
+  belongs to you — encrypt/store it with your own tools.
+- **Export-age reminder** (story 37): the panel persistently shows the
+  age of the latest export (timestamp kept in `chrome.storage.local`
+  under `lastPlaintextExportAt`) and warns once it is older than the
+  documented threshold `EXPORT_WARN_AGE_MS = 7 days`
+  (`lib/backup.ts`).
+- **Import plaintext backup**: the core validates the whole document
+  first (structure + uniqueness, iron rule 3 — a bad file writes zero
+  bytes), then re-encrypts every secret under the current master key
+  and atomically replaces the vault.
+- **Clear local data (password change)**: there is no "change password"
+  feature (ADR-0001). The flow is export → clear local data → create the
+  new master password (the popup's first-run prompt) → import here.
+
+## Native messaging manifest
 `native-messaging/com.viper.shim.json`:
 
 - `name`: `com.viper.shim` (what the background passes to

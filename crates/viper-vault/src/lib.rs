@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod disk;
 pub mod model;
 pub mod paths;
+pub mod plaintext;
 pub mod ser;
 pub mod wire;
 

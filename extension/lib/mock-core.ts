@@ -565,6 +565,151 @@ export class MockCore {
           updated: false,
         };
       }
+      // ── Plaintext export / import + 恢复合同 (spec stories 30, 36–39;
+      // ADR-0001; ticket 11). The mock mirrors the documented semantics:
+      // export is unlocked-only and fully decrypted; import validates the
+      // whole document first (iron rule 3 — a rejection changes NOTHING);
+      // destroy clears vault data from any state. ───────────────────────
+      case 'export-plaintext': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const exportedAt = Date.now();
+        const doc = {
+          app: 'viper',
+          version: 1,
+          exportedAt,
+          bookmarks: this.bookmarks.map((b) => ({
+            id: b.bookmark_id,
+            title: b.title,
+            remarks: b.remarks,
+            tags: b.tags.map((t) => t.id),
+            linkedInfos: b.linked_infos.map((l) => l.id),
+            urls: b.urls.map((u) => ({ ...u })),
+            accounts: b.accounts.map((username) => ({
+              username,
+              password: b.passwords[username] ?? '',
+            })),
+            records: b.records.map((r) => {
+              switch (r.template) {
+                case 'note':
+                  return { template: 'note', name: r.name, content: r.content };
+                case 'secret':
+                  return {
+                    template: 'secret',
+                    name: r.name,
+                    content: r.content,
+                    socketExposure: r.socketExposure,
+                  };
+                case 'ssh-key':
+                  return {
+                    template: 'ssh-key',
+                    name: r.name,
+                    privateKey: r.content,
+                    publicKey: r.publicKey ?? '',
+                    comment: r.comment ?? '',
+                    socketExposure: r.socketExposure,
+                  };
+              }
+            }),
+            status: b.status,
+            createdAt: b.created_at,
+            updatedAt: b.updated_at,
+            lastUsedAt: b.last_used_at,
+          })),
+          tags: this.globalTags(),
+          linkedInfos: this.globalLinkedInfos(),
+          settings: {},
+        };
+        return {
+          result: 'exported',
+          json: JSON.stringify(doc, null, 2) + '\n',
+          exported_at: exportedAt,
+        };
+      }
+      case 'import-plaintext': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        // Iron rule 3: validate EVERYTHING before changing anything.
+        let doc: unknown;
+        try {
+          doc = JSON.parse(request.json);
+        } catch {
+          return { result: 'error', code: 'invalid-request', message: 'export document is not JSON' };
+        }
+        const err = this.validateImport(doc);
+        if (err) return err;
+        const valid = doc as {
+          bookmarks: Array<{
+            id: string;
+            title: string;
+            remarks?: string;
+            tags?: string[];
+            linkedInfos?: string[];
+            urls?: Array<{ url: string; match: 'host' | 'exact' | 'prefix' }>;
+            accounts?: Array<{ username: string; password: string }>;
+            records?: Array<{
+              template: 'note' | 'secret' | 'ssh-key';
+              name: string;
+              content?: string;
+              privateKey?: string;
+              publicKey?: string;
+              comment?: string;
+              socketExposure?: SocketExposure;
+            }>;
+            status: BookmarkStatus;
+            createdAt: number;
+            updatedAt: number;
+            lastUsedAt: number;
+          }>;
+          tags?: Array<{ id: string; name: string; color: string }>;
+          linkedInfos?: Array<{ id: string; name: string; value: string }>;
+        };
+        const tagsById = new Map((valid.tags ?? []).map((t) => [t.id, t]));
+        const infosById = new Map((valid.linkedInfos ?? []).map((l) => [l.id, l]));
+        this.bookmarks = valid.bookmarks.map((b) => ({
+          bookmark_id: b.id,
+          title: b.title,
+          remarks: b.remarks ?? '',
+          status: b.status,
+          tags: (b.tags ?? []).map((id) => tagsById.get(id) ?? { id, name: id, color: '' }),
+          linked_infos: (b.linkedInfos ?? []).map(
+            (id) => infosById.get(id) ?? { id, name: id, value: '' },
+          ),
+          urls: (b.urls ?? []).map((u) => ({ ...u })),
+          accounts: (b.accounts ?? []).map((a) => a.username),
+          passwords: Object.fromEntries((b.accounts ?? []).map((a) => [a.username, a.password])),
+          records: (b.records ?? []).map((r) =>
+            r.template === 'note'
+              ? { name: r.name, template: 'note' as const, content: r.content ?? '' }
+              : r.template === 'secret'
+                ? {
+                    name: r.name,
+                    template: 'secret' as const,
+                    content: r.content ?? '',
+                    socketExposure: r.socketExposure,
+                  }
+                : {
+                    name: r.name,
+                    template: 'ssh-key' as const,
+                    content: r.privateKey ?? '',
+                    publicKey: r.publicKey ?? '',
+                    comment: r.comment ?? '',
+                    socketExposure: r.socketExposure,
+                  },
+          ),
+          created_at: b.createdAt,
+          updated_at: b.updatedAt,
+          last_used_at: b.lastUsedAt,
+        }));
+        return { result: 'ok' };
+      }
+      case 'destroy-vault':
+        // Allowed from ANY state (locked/corrupt included): explicit
+        // manual recovery, ADR-0001 恢复合同 step 1.
+        this.bookmarks = [];
+        this.password = null;
+        this.state = 'no-vault';
+        return { result: 'ok' };
       default:
         return { result: 'error', code: 'invalid-request', message: 'unsupported by the mock' };
     }
@@ -593,9 +738,89 @@ export class MockCore {
     }
   }
 
+  /** Global tag definitions (deduped by id) for the export document. */
+  private globalTags(): Array<{ id: string; name: string; color: string }> {
+    const byId = new Map<string, { id: string; name: string; color: string }>();
+    for (const b of this.bookmarks) for (const t of b.tags) byId.set(t.id, t);
+    return [...byId.values()];
+  }
+
+  /** Global linked-info definitions (deduped by id) for the export. */
+  private globalLinkedInfos(): Array<{ id: string; name: string; value: string }> {
+    const byId = new Map<string, { id: string; name: string; value: string }>();
+    for (const b of this.bookmarks) for (const l of b.linked_infos) byId.set(l.id, l);
+    return [...byId.values()];
+  }
+
+  /**
+   * Iron rule 3 validation for import (mirrors the core's documented
+   * checks): envelope constants, structural shape, global title
+   * uniqueness, per-bookmark record-name uniqueness, tag/linkedInfo
+   * referential integrity. Returns the rejection or null when valid.
+   */
+  private validateImport(doc: unknown): Response | null {
+    if (typeof doc !== 'object' || doc === null) {
+      return { result: 'error', code: 'invalid-request', message: 'export document must be an object' };
+    }
+    const d = doc as {
+      app?: unknown;
+      version?: unknown;
+      bookmarks?: unknown;
+      tags?: unknown;
+      linkedInfos?: unknown;
+    };
+    if (d.app !== 'viper') {
+      return { result: 'error', code: 'invalid-request', message: `app must be "viper", got ${JSON.stringify(d.app)}` };
+    }
+    if (d.version !== 1) {
+      return { result: 'error', code: 'invalid-request', message: `version must be 1, got ${JSON.stringify(d.version)}` };
+    }
+    if (!Array.isArray(d.bookmarks)) {
+      return { result: 'error', code: 'invalid-request', message: 'bookmarks must be an array' };
+    }
+    const tagIds = new Set(
+      (Array.isArray(d.tags) ? d.tags : []).map((t: { id?: unknown }) => t.id),
+    );
+    const infoIds = new Set(
+      (Array.isArray(d.linkedInfos) ? d.linkedInfos : []).map((l: { id?: unknown }) => l.id),
+    );
+    const titles = new Set<string>();
+    const ids = new Set<string>();
+    for (const b of d.bookmarks as Array<Record<string, unknown>>) {
+      if (typeof b.id !== 'string' || b.id === '' || typeof b.title !== 'string' || b.title === '') {
+        return { result: 'error', code: 'invalid-request', message: 'bookmark id and title must be non-empty strings' };
+      }
+      if (!ids.add(b.id)) {
+        return { result: 'error', code: 'duplicate', message: `duplicate bookmark id ${b.id}` };
+      }
+      if (!titles.add(b.title)) {
+        return { result: 'error', code: 'duplicate', message: `bookmark title "${b.title}" appears more than once` };
+      }
+      for (const t of (b.tags as string[] | undefined) ?? []) {
+        if (!tagIds.has(t)) {
+          return { result: 'error', code: 'invalid-request', message: `bookmark ${b.id} references unknown tag id ${t}` };
+        }
+      }
+      for (const l of (b.linkedInfos as string[] | undefined) ?? []) {
+        if (!infoIds.has(l)) {
+          return { result: 'error', code: 'invalid-request', message: `bookmark ${b.id} references unknown linkedInfo id ${l}` };
+        }
+      }
+      const names = new Set<string>();
+      for (const r of (b.records as Array<{ name?: unknown }> | undefined) ?? []) {
+        if (typeof r.name !== 'string' || r.name === '') {
+          return { result: 'error', code: 'invalid-request', message: 'record name must be a non-empty string' };
+        }
+        if (!names.add(r.name)) {
+          return { result: 'error', code: 'duplicate', message: `record name "${r.name}" appears more than once in bookmark ${b.id}` };
+        }
+      }
+    }
+    return null;
+  }
+
   /** Numeric-suffix title dedup (spec story 13), mirroring model::dedup. */
-  private dedupTitle(want: string): string {
-    const used = new Set(this.bookmarks.map((b) => b.title));
+  private dedupTitle(want: string): string {    const used = new Set(this.bookmarks.map((b) => b.title));
     if (!used.has(want)) return want;
     for (let n = 2; ; n++) {
       const candidate = `${want} (${n})`;

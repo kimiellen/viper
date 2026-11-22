@@ -9,6 +9,7 @@ use viper_vault::model::{
     Account, Bookmark, BookmarkStatus, ExposureMode, LinkedInfo, MatchRule, SocketExposure, Tag,
     UrlRule, Vault, VaultRecord,
 };
+use viper_vault::plaintext::PlaintextExport;
 use viper_vault::wire::{
     AccountCredentials, EntryRef, ErrorCode, ListBookmark, ListRecord, LinkedInfoInput,
     PromptInfo, RecordInput, RecordTemplate, Request, Response, TagInput, VaultState,
@@ -461,6 +462,13 @@ impl Core {
                 username,
                 password,
             ),
+            // Plaintext export / import + 恢复合同 (spec stories 30,
+            // 36–39; ADR-0001; ticket 11). Management ops — the
+            // capability matrix above already restricts them to `full`
+            // clients. All three are audited.
+            Request::ExportPlaintext => self.export_plaintext(client),
+            Request::ImportPlaintext { json } => self.import_plaintext(client, json),
+            Request::DestroyVault => self.destroy_vault(client),
             Request::ApproveClient { .. } | Request::RevokeClient { .. } => {
                 unreachable!("handled above")
             }
@@ -979,7 +987,9 @@ impl Core {
         self.tokens.clear();
         self.prompts.clear();
         let password = Zeroizing::new(master_password.as_bytes().to_vec());
-        let (vault, key) = match Vault::create(&password, self.kdf_for_create.clone()) {
+        // Per-vault salt (DESIGN.md §5): recreate-after-destroy gets a
+        // fresh salt, not the boot-time one.
+        let (vault, key) = match Vault::create(&password, self.kdf_for_create.with_fresh_salt()) {
             Ok(v) => v,
             Err(e) => return error(ErrorCode::Internal, e.to_string()),
         };
@@ -1053,6 +1063,118 @@ impl Core {
                 Response::Ok
             }
         }
+    }
+
+    /// Export the whole vault as deliberately-unencrypted JSON (spec
+    /// story 36, ADR-0001). Unlocked only: the core is the sole key
+    /// holder, so only it can decrypt the `$enc` fields. Audited as
+    /// `$export`.
+    fn export_plaintext(&mut self, client: &str) -> Response {
+        let response = match &self.runtime {
+            Runtime::Unlocked(u) => {
+                let exported_at = now_ms();
+                match PlaintextExport::from_vault(&u.vault, &u.key, exported_at)
+                    .and_then(|doc| doc.to_json())
+                {
+                    Ok(json) => Response::Exported { json, exported_at },
+                    Err(e) => error(ErrorCode::Internal, e.to_string()),
+                }
+            }
+            Runtime::Locked(_) => error(ErrorCode::Locked, "vault is locked; unlock first"),
+            Runtime::NoVault => {
+                error(ErrorCode::NoVault, "no vault exists; create one first")
+            }
+            Runtime::Corrupt(m) => error(
+                ErrorCode::Corrupt,
+                format!("vault is in the read-only error state: {m}"),
+            ),
+        };
+        let result = match &response {
+            Response::Exported { .. } => "ok",
+            Response::Error { code, .. } => code.as_str(),
+            _ => "internal",
+        };
+        self.audit(client, "$export", result);
+        response
+    }
+
+    /// Import a plaintext export document (spec stories 30, 38–39; iron
+    /// rule 3): the WHOLE document is validated first — structure,
+    /// envelope constants, global title uniqueness, per-bookmark
+    /// record-name uniqueness — and a single validation failure writes
+    /// ZERO bytes and leaves the in-memory model untouched. On success
+    /// every sensitive field is re-encrypted under the CURRENT key and
+    /// the vault is atomically replaced (write-through). The current
+    /// header (KDF) is kept: an import never changes the master password.
+    /// Audited as `$import`.
+    fn import_plaintext(&mut self, client: &str, json: &str) -> Response {
+        // Iron rule 3, first half: parse + full validation BEFORE any
+        // state is touched.
+        let doc = match PlaintextExport::parse(json) {
+            Ok(doc) => doc,
+            Err(e) => {
+                let code = match e {
+                    viper_vault::Error::Duplicate(_) => ErrorCode::Duplicate,
+                    _ => ErrorCode::InvalidRequest,
+                };
+                let response = error(code, format!("invalid export document: {e}"));
+                self.audit(client, "$import", code.as_str());
+                return response;
+            }
+        };
+        let response = self.import_validated(doc);
+        let result = match &response {
+            Response::Ok => "ok",
+            Response::Error { code, .. } => code.as_str(),
+            _ => "internal",
+        };
+        self.audit(client, "$import", result);
+        response
+    }
+
+    fn import_validated(&mut self, doc: PlaintextExport) -> Response {
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let header = unlocked.vault.header.clone();
+        let vault = match doc.into_vault(header, &unlocked.key) {
+            Ok(v) => v,
+            Err(e) => return error(ErrorCode::InvalidRequest, e.to_string()),
+        };
+        unlocked.vault = vault;
+        // Atomic replace: store.store revalidates (iron rule 3, second
+        // half) before writing. Iron rule 2: a failed write keeps the
+        // in-memory restore and retries.
+        self.write_through().unwrap_or(Response::Ok)
+    }
+
+    /// Clear local vault data — step 1 of the password-change recovery
+    /// contract (ADR-0001: clear → create → import). Explicit and manual,
+    /// so it works from EVERY state, including locked and the read-only
+    /// error state (it is the way out of an iron-rule-1 stall when the
+    /// user holds a plaintext export). Only vault.json / vault.json.bak
+    /// go; pairing, audit and the shim identity stay. Audited as
+    /// `$destroy-vault`.
+    fn destroy_vault(&mut self, client: &str) -> Response {
+        let response = match self.store.destroy() {
+            Ok(()) => {
+                self.runtime = Runtime::NoVault;
+                self.dirty = false;
+                Response::Ok
+            }
+            Err(e) => error(
+                ErrorCode::Internal,
+                format!("failed to remove the vault files: {e}"),
+            ),
+        };
+        let result = match &response {
+            Response::Ok => "ok",
+            Response::Error { code, .. } => code.as_str(),
+            _ => "internal",
+        };
+        self.audit(client, "$destroy-vault", result);
+        response
     }
 
     fn put_secret(&mut self, bookmark_title: &str, record_name: &str, content: &str) -> Response {

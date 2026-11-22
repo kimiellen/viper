@@ -1,5 +1,6 @@
 import { browser } from 'wxt/browser';
 
+import { BackupModel, type BackupView, type KeyValueStore } from '../../lib/backup';
 import { ViperClient, type BookmarkDraft } from '../../lib/client';
 import { entryRef, ManageModel, type ManageMode, type ManageView } from '../../lib/manage-model';
 import type {
@@ -394,6 +395,88 @@ class DomView implements ManageView {
 }
 
 const model = new ManageModel(new ViperClient(new BackgroundChannel()), new DomView(() => model));
+
+// ── Plaintext backup panel (spec stories 36–38; ADR-0001 恢复合同) ──────
+
+/** chrome.storage.local as the backup model's key-value seam. */
+const storage: KeyValueStore = {
+  get: (key) => browser.storage.local.get(key).then((r) => r[key] as unknown),
+  set: (key, value) => browser.storage.local.set({ [key]: value }),
+};
+
+/** Offer the export document as a download (Blob + anchor click). */
+function downloadJson(filename: string, text: string): void {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/** Maps `BackupView` calls onto the backup panel's DOM nodes. */
+class DomBackupView implements BackupView {
+  private byId<T extends HTMLElement>(id: string): T {
+    return document.getElementById(id) as T;
+  }
+
+  setLastExport(text: string): void {
+    this.byId('bk-last').textContent = text;
+  }
+
+  setExportWarning(warning: string | null): void {
+    const node = this.byId('bk-warning');
+    node.textContent = warning ?? '';
+    node.hidden = warning === null;
+  }
+
+  setError(message: string): void {
+    this.byId('bk-error').textContent = message;
+  }
+
+  setStatus(message: string): void {
+    this.byId('bk-status').textContent = message;
+  }
+}
+
+const backup = new BackupModel(
+  new ViperClient(new BackgroundChannel()),
+  storage,
+  new DomBackupView(),
+  downloadJson,
+);
+
+document.getElementById('bk-export')!.addEventListener('click', () => void backup.exportNow());
+
+document.getElementById('bk-import')!.addEventListener('click', () => {
+  const input = document.getElementById('bk-file') as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  void file.text().then((text) =>
+    backup.importJson(text).then((ok) => {
+      input.value = '';
+      // The import replaced the vault; re-render the bookmark list.
+      if (ok) void model.init();
+    }),
+  );
+});
+
+const DESTROY_CONFIRM =
+  'Clear ALL local vault data? This is step 1 of a password change (ADR-0001) ' +
+  'and is only safe with a fresh plaintext export in hand. Continue?';
+for (const id of ['bk-destroy', 'bk-destroy-corrupt']) {
+  document.getElementById(id)?.addEventListener('click', () => {
+    if (confirm(DESTROY_CONFIRM)) {
+      void backup.destroyVault().then((ok) => {
+        // The vault is gone; the page re-probes into no-vault state and
+        // the popup offers the new-master-password prompt (step 2).
+        if (ok) void model.init();
+      });
+    }
+  });
+}
+
+void backup.refresh();
 
 document.getElementById('search')!.addEventListener('input', (event) => {
   model.setQuery((event.target as HTMLInputElement).value);

@@ -76,6 +76,14 @@ impl KdfParams {
         }
     }
 
+    /// Same cost parameters with a fresh random salt: every vault
+    /// creation gets its own salt (DESIGN.md §5 — per-vault salt), even
+    /// when the daemon recreates a vault after `destroy-vault` (ADR-0001
+    /// 恢复合同: clear → create → import).
+    pub fn with_fresh_salt(&self) -> Self {
+        Self::new(self.m, self.t, self.p)
+    }
+
     /// Memory cost in KiB.
     pub fn m_cost_kib(&self) -> u32 {
         self.m

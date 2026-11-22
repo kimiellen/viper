@@ -18,6 +18,8 @@
       .record .name { font-weight: 600; }
       .meta { color: #666; font-size: 12px; }
       button.danger { background: #b00020; color: #fff; border: 0; padding: 4px 8px; }
+      #bk-warning, .error { color: #b06000; white-space: pre-wrap; }
+      #bk-warning { font-weight: 600; }
       fieldset { border: 1px solid #ddd; border-radius: 6px; margin: 8px 0; }
       label { display: block; margin: 4px 0; }
       label > span { display: inline-block; min-width: 110px; }
@@ -37,6 +39,10 @@
 
     <section id="error-mode" data-mode="error" hidden>
       <p>Something went wrong; see the error above.</p>
+      <p>
+        <button id="bk-destroy-corrupt" class="danger">Clear local data and start over</button>
+        <span class="meta">Manual recovery from a corrupt vault (iron rule 1) — only with a plaintext export in hand.</span>
+      </p>
     </section>
 
     <section id="main" data-mode="main" hidden>
@@ -44,6 +50,24 @@
         <input id="search" type="text" placeholder="search titles, tags, urls, records…" />
         <span id="lock-hint" class="meta" hidden>Vault locked — metadata searchable, writes disabled.</span>
       </div>
+
+      <fieldset id="backup">
+        <legend>Plaintext backup (恢复合同, ADR-0001)</legend>
+        <p class="meta">Latest plaintext export: <span id="bk-last">…</span></p>
+        <p id="bk-warning" hidden></p>
+        <div class="row">
+          <button id="bk-export" data-writable>Export plaintext backup</button>
+          <input id="bk-file" type="file" accept=".json,application/json" data-writable />
+          <button id="bk-import" data-writable>Import plaintext backup</button>
+          <button id="bk-destroy" class="danger">Clear local data (password change)</button>
+        </div>
+        <p class="meta">
+          The export is <strong>not encrypted</strong> — protect it with your own tools. Password change =
+          export → clear local data → create the new master password (popup) → import here.
+        </p>
+        <p id="bk-status" class="meta"></p>
+        <p id="bk-error" class="error"></p>
+      </fieldset>
 
       <fieldset id="new-bookmark" data-writable>
         <legend>New bookmark</legend>
