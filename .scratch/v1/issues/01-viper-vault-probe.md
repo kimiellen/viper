@@ -4,13 +4,13 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Bookmark / VaultRecord（note、secret、ssh-key 三模板）/ tags / linkedInfos 数据模型，与 GLOSSARY 术语一致
-- [ ] Argon2id（m=64MiB, t=3, p=4）派生 + XChaCha20-Poly1305 字段加密，`{"$enc":"v2",nonce,data}` 自描述 envelope
-- [ ] 未修改字段不重新加密（密文稳定，git diff 语义前提）
-- [ ] 确定性序列化：相同模型产出逐字节相同的文件
-- [ ] 原子写协议：tmp + fsync + rename + dir fsync + `.bak` 保留 + `flock` 单写入者
-- [ ] `header.version` / `header.kdf` 文件头结构
-- [ ] 密钥与解密值使用 zeroize（库 API 层面）
-- [ ] 序列化 → 解析往返恒等的 property test
+- [x] Bookmark / VaultRecord（note、secret、ssh-key 三模板）/ tags / linkedInfos 数据模型，与 GLOSSARY 术语一致
+- [x] Argon2id（m=64MiB, t=3, p=4）派生 + XChaCha20-Poly1305 字段加密，`{"$enc":"v2",nonce,data}` 自描述 envelope
+- [x] 未修改字段不重新加密（密文稳定，git diff 语义前提）
+- [x] 确定性序列化：相同模型产出逐字节相同的文件
+- [x] 原子写协议：tmp + fsync + rename + dir fsync + `.bak` 保留 + `flock` 单写入者
+- [x] `header.version` / `header.kdf` 文件头结构
+- [x] 密钥与解密值使用 zeroize（库 API 层面）
+- [x] 序列化 → 解析往返恒等的 property test

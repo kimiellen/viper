@@ -4,13 +4,13 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] native messaging manifest 注册，`allowed_origins` 钉死固定扩展 ID（沿用 vipper M40 固定 manifest key 方案）
-- [ ] `viper-cli native-shim`：stdio 帧 ↔ UDS 帧同构原样转发，不持有密钥、不做决策
-- [ ] shim 持专属身份密钥对，配对获 full 能力（clients.json）
-- [ ] 扩展（vipper 迁入骨架）经 shim 连 core：配对握手、创建主密码（首跑）、解锁、落锁
-- [ ] 锁定按钮 + `chrome.idle` locked 检测通知 core 落锁（v1 过渡方案）
-- [ ] 锁定/解锁状态在扩展 UI 正确呈现；锁定态搜索/列表可用
-- [ ] TS 侧协议消息类型手工镜像 serde 类型（不上 codegen）
-- [ ] 扩展契约测试：协议 mock 跑通解锁/落锁流程
+- [x] native messaging manifest 注册，`allowed_origins` 钉死固定扩展 ID（沿用 vipper M40 固定 manifest key 方案）
+- [x] `viper-cli native-shim`：stdio 帧 ↔ UDS 帧同构原样转发，不持有密钥、不做决策
+- [x] shim 持专属身份密钥对，配对获 full 能力（clients.json）
+- [x] 扩展（vipper 迁入骨架）经 shim 连 core：配对握手、创建主密码（首跑）、解锁、落锁
+- [x] 锁定按钮 + `chrome.idle` locked 检测通知 core 落锁（v1 过渡方案）
+- [x] 锁定/解锁状态在扩展 UI 正确呈现；锁定态搜索/列表可用
+- [x] TS 侧协议消息类型手工镜像 serde 类型（不上 codegen）
+- [x] 扩展契约测试：协议 mock 跑通解锁/落锁流程

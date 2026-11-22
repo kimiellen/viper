@@ -4,11 +4,11 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 独立 bin `vipper2viper`（同 workspace，共享 viper-vault crate）
-- [ ] 读取并校验 VaultExport v2（结构 + 唯一性，铁律三：失败不写一字节）
-- [ ] 敏感字段用新主密码派生密钥重新加密（$enc envelope）
-- [ ] 幂等：重复执行结果不变
-- [ ] golden-file 测试：固定 fixture → 期望输出；无效 fixture → 拒绝且零写入
-- [ ] 迁移事件可审计（至少 stderr/日志明确报告迁移条目数）
+- [x] 独立 bin `vipper2viper`（同 workspace，共享 viper-vault crate）
+- [x] 读取并校验 VaultExport v2（结构 + 唯一性，铁律三：失败不写一字节）
+- [x] 敏感字段用新主密码派生密钥重新加密（$enc envelope）
+- [x] 幂等：重复执行结果不变
+- [x] golden-file 测试：固定 fixture → 期望输出；无效 fixture → 拒绝且零写入
+- [x] 迁移事件可审计（至少 stderr/日志明确报告迁移条目数）

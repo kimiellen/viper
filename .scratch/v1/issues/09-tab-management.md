@@ -4,9 +4,9 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] tab group 快照保存/恢复/管理功能迁移自 vipper
-- [ ] 快照仅存 `chrome.storage.local`，不进 vault、不同步
-- [ ] 锁定态可用（不依赖 core 解锁状态）
-- [ ] 现有 vipper 行为的回归测试（协议无关，纯扩展本地）
+- [x] tab group 快照保存/恢复/管理功能迁移自 vipper
+- [x] 快照仅存 `chrome.storage.local`，不进 vault、不同步
+- [x] 锁定态可用（不依赖 core 解锁状态）
+- [x] 现有 vipper 行为的回归测试（协议无关，纯扩展本地）

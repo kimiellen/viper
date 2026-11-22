@@ -1,0 +1,335 @@
+/**
+ * Wire protocol message types (DESIGN.md §3; spec §Implementation
+ * Decisions) — hand-mirrored from `crates/viper-vault/src/wire.rs`. Keep
+ * the two in sync by hand; message volume is deliberately small (no
+ * codegen). serde tag/rename conventions there are the wire format here:
+ * `Request` is `{"op": <kebab-case>, ...}`, `Response` is
+ * `{"result": <kebab-case>, ...}`.
+ *
+ * 条目引用 (GLOSSARY): `<bookmark-id>/<record-name>` — anchors on the
+ * immutable bookmark id, never the mutable title.
+ */
+
+/** Runtime vault state, as reported by `status` (VaultState in wire.rs). */
+export type VaultState =
+  /** No vault exists yet; awaiting creation (first run). */
+  | 'no-vault'
+  /** Vault exists, key material zeroed; metadata stays readable. */
+  | 'locked'
+  /** Vault unlocked; key material lives in core memory only. */
+  | 'unlocked'
+  /** vault.json failed to parse; read-only error state (iron rule 1). */
+  | 'corrupt';
+
+/** Stable machine-readable rejection codes (ErrorCode in wire.rs). */
+export type ErrorCode =
+  | 'locked'
+  | 'no-vault'
+  | 'vault-exists'
+  | 'already-unlocked'
+  | 'wrong-password'
+  | 'not-found'
+  | 'duplicate'
+  | 'invalid-request'
+  | 'corrupt'
+  | 'disk-write'
+  | 'internal'
+  | 'pending'
+  | 'forbidden'
+  /** socketExposure policy refusal: ⛔ / whitelist miss / prompt denied. */
+  | 'denied'
+  /** `get --wait N` expired while still queued (locked / prompt pending). */
+  | 'wait-timeout'
+  /** Non-blocking view of a queued 🔔 fetch (the daemon holds the line). */
+  | 'approval-pending';
+
+/** Client → core requests (encrypted inside channel packets). */
+export type Request =
+  | { op: 'status' }
+  /** First-run vault creation; the vault starts unlocked. */
+  | { op: 'create'; master_password: string }
+  | { op: 'unlock'; master_password: string }
+  | { op: 'lock' }
+  | { op: 'put-secret'; bookmark_title: string; record_name: string; content: string }
+  /**
+   * Fetch a record by 条目引用. Queues while locked or awaiting a 🔔
+   * decision (§7.4); `wait_seconds` bounds the wait (`get --wait N`,
+   * spec story 10), absent = wait indefinitely.
+   */
+  | { op: 'get'; reference: string; wait_seconds?: number }
+  /** Enumerate plaintext metadata (`full` capability only). */
+  | { op: 'list' }
+  | { op: 'approve-client'; fingerprint: string }
+  | { op: 'revoke-client'; fingerprint: string }
+  /**
+   * 🔔 prompt channel (spec story 22; ticket 07): the extension POLLS the
+   * prompts awaiting a user decision, then answers each with
+   * `resolve-prompt`. (`full` capability only.)
+   */
+  | { op: 'pending-prompts' }
+  /** The user's per-request decision; `allow` issues a TTL-bound token. */
+  | { op: 'resolve-prompt'; id: string; allow: boolean }
+  // ── Bookmark CRUD (spec stories 11–13; ticket 06) ──────────────────────
+  // All management writes require an unlocked vault and the `full`
+  // capability; the core is the sole writer (write-through to disk).
+  | {
+      op: 'create-bookmark';
+      title: string;
+      remarks?: string;
+      tags?: TagInput[];
+      linked_infos?: LinkedInfoInput[];
+      urls?: UrlRule[];
+    }
+  | {
+      op: 'update-bookmark';
+      bookmark_id: string;
+      title: string;
+      remarks?: string;
+      tags?: TagInput[];
+      linked_infos?: LinkedInfoInput[];
+      urls?: UrlRule[];
+    }
+  /** Archive / unarchive; the title stays reserved while archived. */
+  | { op: 'set-bookmark-status'; bookmark_id: string; status: BookmarkStatus }
+  /** Physical deletion (no tombstones, ADR-0002). */
+  | { op: 'delete-bookmark'; bookmark_id: string }
+  | { op: 'create-record'; bookmark_id: string; record: RecordInput }
+  | { op: 'update-record'; bookmark_id: string; name: string; record: RecordInput }
+  | { op: 'delete-record'; bookmark_id: string; name: string }
+  /** 三态开关 (story 15): ⛔ / 🔔 / ✅ per client-fingerprint whitelist. */
+  | { op: 'set-socket-exposure'; bookmark_id: string; name: string; exposure: SocketExposure }
+  /** `git init -b main` in the data dir (spec story 32; `full` only). */
+  | { op: 'git-init' }
+  /** `git remote add origin <remote>` (settings-page remote address). */
+  | { op: 'git-set-remote'; remote: string }
+  /** Commit the working tree with the user's message (`git add -A` + `git commit -m`). */
+  | { op: 'git-commit'; message: string }
+  /** `git pull` / `git push` pass-throughs (ADR-0002: no git logic in viper). */
+  | { op: 'git-pull' }
+  | { op: 'git-push' }
+  /** Git state for the settings UI grey logic (story 33). */
+  | { op: 'git-status' }
+  // ── Autofill & save interception (spec stories 13, 17; ticket 08) ────
+  /** Fetch a bookmark's decrypted login accounts for autofill. A secret
+   *  read: unlocked vault only, every fetch audited per account in core. */
+  | { op: 'get-accounts'; bookmark_id: string }
+  /** The automatic save-interception path: attach to `bookmark_id` (a
+   *  repeated username updates its password in place) or — without it —
+   *  create a new bookmark titled `title`, deduping clashes with numeric
+   *  suffixes (story 13: capture never blocks on naming). Writes only
+   *  while unlocked. */
+  | {
+      op: 'save-login';
+      bookmark_id?: string;
+      title?: string;
+      url: string;
+      match: MatchRule;
+      username: string;
+      password: string;
+    }
+  // ── Plaintext export / import + 恢复合同 (spec stories 30, 36–39;
+  // ADR-0001; ticket 11). Management ops: unlocked vault + `full`
+  // capability; all three are audited by the core. ─────────────────────
+  /** Export the whole vault as deliberately-unencrypted JSON (ADR-0001). */
+  | { op: 'export-plaintext' }
+  /** Import a plaintext export document: fully validated first (iron
+   *  rule 3 — zero bytes on any error), then re-encrypted under the
+   *  current key and atomically written. */
+  | { op: 'import-plaintext'; json: string }
+  /** Clear local vault data (password-change step 1: clear → create →
+   *  import). Works from any state; pairing/audit are NOT touched. */
+  | { op: 'destroy-vault' };
+
+/** Bookmark lifecycle state (mirrors model::BookmarkStatus). */
+export type BookmarkStatus = 'active' | 'archived';
+
+/** URL match rule kinds (mirrors model::MatchRule). */
+export type MatchRule = 'host' | 'exact' | 'prefix';
+
+/** URL match rule (mirrors model::UrlRule). */
+export interface UrlRule {
+  url: string;
+  match: MatchRule;
+}
+
+/** 三态开关 states (mirrors model::ExposureMode). */
+export type ExposureMode = 'deny' | 'ask' | 'allow';
+
+/** socketExposure (mirrors model::SocketExposure): ⛔ deny (default) /
+ *  🔔 ask each time / ✅ allow whitelisted client fingerprints. */
+export interface SocketExposure {
+  mode: ExposureMode;
+  /** Client fingerprints; only meaningful when `mode` is `allow`. */
+  clients?: string[];
+}
+
+/** A global tag, referenced from bookmarks by id (mirrors model::Tag). */
+export interface Tag {
+  id: string;
+  name: string;
+  color: string;
+}
+
+/** A global linked info (mirrors model::LinkedInfo); value stays plaintext. */
+export interface LinkedInfo {
+  id: string;
+  name: string;
+  value: string;
+}
+
+/** A tag as the management UI submits it: `id` absent = the core creates
+ *  a new global tag and assigns the id. */
+export interface TagInput {
+  id?: string;
+  name: string;
+  color?: string;
+}
+
+/** A linked info as the management UI submits it; same id semantics. */
+export interface LinkedInfoInput {
+  id?: string;
+  name: string;
+  value?: string;
+}
+
+/** The record template tag (mirrors the model's `template` values). */
+export type RecordTemplate = 'note' | 'secret' | 'ssh-key';
+
+/** A record as submitted by the management UI (plaintext over the
+ *  encrypted channel; the core encrypts the ciphertext fields). */
+export type RecordInput =
+  | { template: 'note'; name: string; content: string }
+  | { template: 'secret'; name: string; content: string; socket_exposure?: SocketExposure }
+  | {
+      template: 'ssh-key';
+      name: string;
+      private_key: string;
+      public_key: string;
+      comment?: string;
+      socket_exposure?: SocketExposure;
+    };
+
+/** One record in a `list` response: metadata only, never content. */
+export interface ListRecord {
+  name: string;
+  template: RecordTemplate;
+  /** Present on secret/ssh-key records (absent = default ⛔). */
+  socket_exposure?: SocketExposure;
+  /** ssh-key only: the plaintext public key. */
+  public_key?: string;
+  /** ssh-key only: the plaintext comment. */
+  comment?: string;
+}
+
+/** One bookmark in a `list` response: plaintext metadata only — readable
+ *  (and searchable) while locked (DESIGN.md §7.4). Ciphertext fields
+ *  never appear here. */
+export interface ListBookmark {
+  bookmark_id: string;
+  title: string;
+  remarks: string;
+  status: BookmarkStatus;
+  /** Resolved global tags referenced by this bookmark. */
+  tags: Tag[];
+  /** Resolved global linked infos referenced by this bookmark. */
+  linked_infos: LinkedInfo[];
+  urls: UrlRule[];
+  /** Account usernames (passwords are ciphertext and never listed). */
+  accounts: string[];
+  records: ListRecord[];
+  created_at: number;
+  updated_at: number;
+  last_used_at: number;
+}
+
+/** One pending 🔔 exposure prompt (mirrors wire.rs `PromptInfo`). */
+export interface PromptInfo {
+  /** Handle for `resolve-prompt`. */
+  id: string;
+  /** Requesting client's fingerprint. */
+  client: string;
+  /** The 条目引用 being fetched. */
+  reference: string;
+  /** Epoch milliseconds when the prompt was raised. */
+  asked_at: number;
+}
+
+/** Core → client responses (encrypted). */
+export type Response =
+  | { result: 'ok' }
+  | { result: 'status'; state: VaultState }
+  | { result: 'put-secret'; reference: string }
+  | { result: 'secret'; reference: string; content: string }
+  | { result: 'list'; bookmarks: ListBookmark[] }
+  | { result: 'bookmark-created'; bookmark_id: string }
+  | { result: 'record-created'; reference: string }
+  /** Git state: repo initialized? remote configured (its URL)? */
+  | { result: 'git-status'; initialized: boolean; remote: string | null }
+  /** A git operation ran; raw exit code + stdout/stderr, verbatim (ADR-0002). */
+  | { result: 'git-output'; command: string; exit_code: number; stdout: string; stderr: string }
+  /** `get-accounts` succeeded: decrypted login credentials (ticket 08). */
+  | { result: 'accounts'; bookmark_id: string; accounts: AccountCredentials[] }
+  /** `save-login` succeeded: the target bookmark + effective (possibly
+   *  deduped) title; `updated` = an existing account's password changed. */
+  | { result: 'login-saved'; bookmark_id: string; title: string; username: string; updated: boolean }
+  /** `export-plaintext` succeeded: the whole vault as one
+   *  deliberately-unencrypted JSON document; `exported_at` (epoch ms)
+   *  feeds the export-age reminder (story 37). */
+  | { result: 'exported'; json: string; exported_at: number }
+  /** `pending-prompts` response: undecided 🔔 prompts. */
+  | { result: 'prompts'; prompts: PromptInfo[] }
+  | { result: 'error'; code: ErrorCode; message: string };
+
+/** A decrypted login credential as served by `accounts` (plaintext over
+ *  the encrypted channel only). */
+export interface AccountCredentials {
+  username: string;
+  password: string;
+}
+
+/** Handshake frames (plaintext, before the session key exists). */
+export type HandshakeFrame =
+  /**
+   * First frame on every connection: pid (verified by the core against
+   * peercred — over the shim it is the shim's pid, announced in
+   * `$shim.hello`), long-term X25519 identity pubkey (base64 — over the
+   * shim it is the shim's dedicated identity, ADR-0003), display name,
+   * and ephemeral X25519 session pubkey (base64).
+   */
+  | { type: '$peer.hello'; pid: number; identity: string; ephemeral: string; name: string }
+  /** Core reply: its own ephemeral X25519 session pubkey (base64). */
+  | { type: '$peer.welcome'; ephemeral: string };
+
+/**
+ * The shim's startup announcement (the one shim-local frame; everything
+ * else is forwarded verbatim). The extension must claim `identity` in
+ * `$peer.hello` and use `pid` as the self-reported pid.
+ */
+export interface ShimHello {
+  type: '$shim.hello';
+  /** Base64 raw X25519 pubkey of the shim's dedicated identity. */
+  identity: string;
+  /** The shim's process id (what the core's peercred check observes). */
+  pid: number;
+}
+
+/** Self-describing ciphertext packet: `{"v":1,"iv":"<b64>","data":"<b64>"}`. */
+export interface Packet {
+  v: number;
+  iv: string;
+  data: string;
+}
+
+export const PACKET_VERSION = 1;
+
+/** Narrow an unknown frame to a typed response; throws on garbage. */
+export function parseResponse(frame: unknown): Response {
+  if (typeof frame !== 'object' || frame === null) {
+    throw new Error(`bad response frame: ${String(frame)}`);
+  }
+  const result = (frame as { result?: unknown }).result;
+  if (typeof result !== 'string') {
+    throw new Error(`response frame without result tag: ${JSON.stringify(frame)}`);
+  }
+  return frame as Response;
+}

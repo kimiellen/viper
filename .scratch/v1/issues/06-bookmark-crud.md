@@ -4,13 +4,13 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Bookmark 完整 CRUD（含归档）与 URL match 规则编辑
-- [ ] tags / linkedInfos 管理
-- [ ] 三种记录模板的创建/编辑/删除（secret、ssh-key 字段加密存储）
-- [ ] socketExposure 三态设置与 ✅ 白名单（按客户端指纹）编辑
-- [ ] 唯一性强制：title 全局唯一、同条目记录名唯一；自动路径序号后缀去重
-- [ ] 锁定态元数据可搜索/列表（密文字段不可读）
-- [ ] 全部写操作经 core 协议落盘（core 唯一写入者）
-- [ ] 管理页 UI 测试（协议 mock）+ core 侧集成测试
+- [x] Bookmark 完整 CRUD（含归档）与 URL match 规则编辑
+- [x] tags / linkedInfos 管理
+- [x] 三种记录模板的创建/编辑/删除（secret、ssh-key 字段加密存储）
+- [x] socketExposure 三态设置与 ✅ 白名单（按客户端指纹）编辑
+- [x] 唯一性强制：title 全局唯一、同条目记录名唯一；自动路径序号后缀去重
+- [x] 锁定态元数据可搜索/列表（密文字段不可读）
+- [x] 全部写操作经 core 协议落盘（core 唯一写入者）
+- [x] 管理页 UI 测试（协议 mock）+ core 侧集成测试

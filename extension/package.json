@@ -1,0 +1,23 @@
+{
+  "name": "viper-extension",
+  "version": "0.1.0",
+  "description": "viper chrome extension (MV3): management UI over the native messaging shim (DESIGN.md §3)",
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "wxt build",
+    "zip": "wxt zip",
+    "postinstall": "wxt prepare"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1",
+    "wxt": "^0.21.5"
+  },
+  "private": true
+}

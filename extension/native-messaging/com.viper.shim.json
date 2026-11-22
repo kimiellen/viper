@@ -1,0 +1,7 @@
+{
+  "name": "com.viper.shim",
+  "description": "viper native messaging shim — dumb stdio <-> UDS frame forwarder (viper-cli native-shim)",
+  "path": "/usr/local/bin/viper-cli",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://mgdgbfpckiemlhclijojndhehpiihndk/"]
+}

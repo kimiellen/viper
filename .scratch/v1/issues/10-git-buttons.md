@@ -4,13 +4,13 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 「初始化本地仓库」按钮（core 在数据目录执行 git init -b main）
-- [ ] 设置页远程地址配置（git remote add origin）
-- [ ] 「本地提交」按钮：用户输入 commit message，提交工作树
-- [ ] 「拉取」「推送」按钮：git pull / git push 直通，输出原样呈现
-- [ ] 置灰逻辑：未 init 禁提交；未配远程禁拉取/推送
-- [ ] 无 git 时 vault 全部功能不受影响
-- [ ] 无任何自动 commit/pull/push/合并逻辑（代码评审红线）
-- [ ] 测试：按钮触发正确 git 命令 + 置灰状态（core 侧 mock git 可注入）
+- [x] 「初始化本地仓库」按钮（core 在数据目录执行 git init -b main）
+- [x] 设置页远程地址配置（git remote add origin）
+- [x] 「本地提交」按钮：用户输入 commit message，提交工作树
+- [x] 「拉取」「推送」按钮：git pull / git push 直通，输出原样呈现
+- [x] 置灰逻辑：未 init 禁提交；未配远程禁拉取/推送
+- [x] 无 git 时 vault 全部功能不受影响
+- [x] 无任何自动 commit/pull/push/合并逻辑（代码评审红线）
+- [x] 测试：按钮触发正确 git 命令 + 置灰状态（core 侧 mock git 可注入）
