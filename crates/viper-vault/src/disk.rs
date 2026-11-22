@@ -54,6 +54,19 @@ impl std::fmt::Debug for VaultStore {
     }
 }
 
+impl Drop for VaultStore {
+    fn drop(&mut self) {
+        // Release the writer flock explicitly instead of relying on the
+        // lock file's close(): recent kernels defer the final fput (and
+        // with it the lock teardown) to a workqueue, so the flock can
+        // outlive close() by tens of microseconds. A restart that reopens
+        // the same data directory in that window — a fast daemon restart,
+        // or the reboot tests — then spuriously fails with Error::Locked.
+        // LOCK_UN removes the lock synchronously, in this syscall.
+        let _ = self._lock.unlock();
+    }
+}
+
 impl VaultStore {
     /// Open `dir` as a vault directory, creating it if needed, and acquire
     /// the single-writer flock. Fails with [`Error::Locked`] if another
