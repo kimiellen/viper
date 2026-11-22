@@ -24,6 +24,37 @@ pub fn configured_git_bin() -> OsString {
     std::env::var_os(GIT_BIN_ENV).unwrap_or_else(|| OsString::from("git"))
 }
 
+/// The `.gitignore` every viper data-directory repo gets (spec stories
+/// 26/43, DESIGN.md §8 安全状态本地化): everything except `vault.json` is
+/// per-device security state that must NEVER be committed or synced —
+/// the pairing registry, the audit log, both identity key files, the
+/// writer flock, write-protocol tmp files, and the local recovery copy
+/// (`vault.json.bak` is a per-device fallback for iron rule 1, DESIGN.md
+/// §6.2/§6.3; it is a snapshot of local disk state, not sync payload).
+pub const GITIGNORE_CONTENT: &str = "\
+# viper data directory: only vault.json is synced. Everything below is
+# per-device security state (DESIGN.md §8, spec story 43) or local
+# write-protocol machinery (DESIGN.md §6.2) — never commit it.
+clients.json
+audit.log
+cli.identity
+shim.identity
+vault.lock
+*.tmp
+vault.json.bak
+";
+
+/// Materialize the default `.gitignore` when absent. An existing file is
+/// never touched: the user owns their repo (ADR-0002 — viper implements
+/// no git logic of its own beyond the button commands).
+fn ensure_gitignore(dir: &Path) -> std::io::Result<()> {
+    let path = dir.join(".gitignore");
+    if !path.exists() {
+        std::fs::write(path, GITIGNORE_CONTENT)?;
+    }
+    Ok(())
+}
+
 /// Raw result of one (logical) git operation, surfaced verbatim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitOutput {
@@ -35,9 +66,15 @@ pub struct GitOutput {
     pub stderr: String,
 }
 
-/// `git init -b main` (spec story 32: single main branch, ADR-0002).
+/// `git init -b main` (spec story 32: single main branch, ADR-0002),
+/// then the per-device-state `.gitignore` ([`GITIGNORE_CONTENT`]) so the
+/// very first commit already excludes the local security files.
 pub fn init(bin: &OsStr, dir: &Path) -> std::io::Result<GitOutput> {
-    run(bin, dir, &["init", "-b", "main"])
+    let out = run(bin, dir, &["init", "-b", "main"])?;
+    if out.exit_code == 0 {
+        ensure_gitignore(dir)?;
+    }
+    Ok(out)
 }
 
 /// `git remote add origin <remote>` (settings-page remote address).
@@ -47,8 +84,11 @@ pub fn set_remote(bin: &OsStr, dir: &Path, remote: &str) -> std::io::Result<GitO
 
 /// Commit the working tree with the user's message: `git add -A` (so
 /// new files are included) followed by `git commit -m <message>`. When
-/// the add fails, the commit is not attempted.
+/// the add fails, the commit is not attempted. The `.gitignore` is
+/// materialized first so repos initialized before it existed (or by
+/// hand) never commit per-device security state either.
 pub fn commit(bin: &OsStr, dir: &Path, message: &str) -> std::io::Result<GitOutput> {
+    ensure_gitignore(dir)?;
     let add = run(bin, dir, &["add", "-A"])?;
     if add.exit_code != 0 {
         return Ok(add);
@@ -217,6 +257,10 @@ mod tests {
         assert_eq!(argv_log(dir.path()), ["init -b main"]);
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, "mock-stdout\n");
+        // The per-device .gitignore is a filesystem side effect, present
+        // even when the git binary is mocked away.
+        let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert!(gitignore.contains("clients.json"));
     }
 
     #[test]
@@ -292,6 +336,119 @@ mod tests {
         std::fs::create_dir(&dotgit).unwrap();
         std::fs::write(dotgit.join("config"), "[core]\n\tbare = false\n").unwrap();
         assert_eq!(status(dir.path()), (true, None));
+    }
+
+    /// Spec stories 26/43 + DESIGN.md §8: `git init` leaves a `.gitignore`
+    /// that excludes ALL per-device security state — `git add -A` then
+    /// stages nothing but `vault.json` and the `.gitignore` itself.
+    #[test]
+    fn init_writes_gitignore_excluding_per_device_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = OsStr::new("git");
+        if run(bin, dir.path(), &["--version"]).is_err() {
+            eprintln!("git not installed; skipping real-git test");
+            return;
+        }
+        let out = init(bin, dir.path()).unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+
+        let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        for excluded in [
+            "clients.json",
+            "audit.log",
+            "cli.identity",
+            "shim.identity",
+            "vault.lock",
+            "*.tmp",
+            "vault.json.bak",
+        ] {
+            assert!(
+                gitignore.lines().any(|l| l.trim() == excluded),
+                ".gitignore must exclude {excluded}:\n{gitignore}"
+            );
+        }
+
+        // Populate every kind of per-device file, then stage everything.
+        for file in [
+            "vault.json",
+            "clients.json",
+            "audit.log",
+            "cli.identity",
+            "shim.identity",
+            "vault.lock",
+            "vault.json.bak",
+            ".vault.json.1.tmp",
+            ".clients.json.1.tmp",
+        ] {
+            std::fs::write(dir.path().join(file), "x").unwrap();
+        }
+        for args in [
+            &["config", "user.name", "viper test"][..],
+            &["config", "user.email", "viper@test"][..],
+        ] {
+            assert_eq!(run(bin, dir.path(), args).unwrap().exit_code, 0);
+        }
+        let out = commit(bin, dir.path(), "snapshot").unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        // Nothing but vault.json + .gitignore was ever staged/committed.
+        let tracked = run(bin, dir.path(), &["ls-files"]).unwrap();
+        let mut tracked: Vec<&str> = tracked.stdout.lines().collect();
+        tracked.sort_unstable();
+        assert_eq!(tracked, [".gitignore", "vault.json"]);
+        // …and the working tree is clean afterwards (ignored files stay put).
+        let status = run(bin, dir.path(), &["status", "--porcelain"]).unwrap();
+        assert_eq!(status.stdout.trim(), "", "{}", status.stdout);
+    }
+
+    /// Repos initialized BEFORE the .gitignore fix (or by hand): the commit
+    /// path materializes the `.gitignore` too, so per-device state still
+    /// never lands in git.
+    #[test]
+    fn commit_ensures_gitignore_for_preexisting_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = OsStr::new("git");
+        if run(bin, dir.path(), &["--version"]).is_err() {
+            eprintln!("git not installed; skipping real-git test");
+            return;
+        }
+        // A repo created without viper's init (no .gitignore).
+        assert_eq!(run(bin, dir.path(), &["init", "-b", "main"]).unwrap().exit_code, 0);
+        for args in [
+            &["config", "user.name", "viper test"][..],
+            &["config", "user.email", "viper@test"][..],
+        ] {
+            assert_eq!(run(bin, dir.path(), args).unwrap().exit_code, 0);
+        }
+        assert!(!dir.path().join(".gitignore").exists());
+        std::fs::write(dir.path().join("vault.json"), "{}\n").unwrap();
+        std::fs::write(dir.path().join("clients.json"), "{}\n").unwrap();
+        std::fs::write(dir.path().join("audit.log"), "x\n").unwrap();
+
+        let out = commit(bin, dir.path(), "fixup").unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let tracked = run(bin, dir.path(), &["ls-files"]).unwrap();
+        let mut tracked: Vec<&str> = tracked.stdout.lines().collect();
+        tracked.sort_unstable();
+        assert_eq!(tracked, [".gitignore", "vault.json"]);
+    }
+
+    /// A user-edited `.gitignore` is never overwritten: init/commit only
+    /// materialize the default when the file is absent.
+    #[test]
+    fn existing_gitignore_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = OsStr::new("git");
+        if run(bin, dir.path(), &["--version"]).is_err() {
+            eprintln!("git not installed; skipping real-git test");
+            return;
+        }
+        std::fs::write(dir.path().join(".gitignore"), "# user rules\n").unwrap();
+        let out = init(bin, dir.path()).unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+            "# user rules\n"
+        );
     }
 
     /// Real-git happy path (spec §Testing Decisions): init creates a
