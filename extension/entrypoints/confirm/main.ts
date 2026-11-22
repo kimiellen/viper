@@ -21,6 +21,11 @@ import { applyTheme, loadPrefs } from '../../lib/ui/prefs';
  * - kind=pair   配对面板（例外，纯信息展示）：viper 的配对批准在
  *   CLI 侧（`viper-cli pairing approve`），本面板轮询 list-clients
  *   展示 pending 客户端，无超时拒绝。
+ * - kind=git-commit  本地提交确认（wui 三按钮）：收集 commit message，
+ *   确认后经 runtime 消息广播回 wui（由 wui 的 GitButtonsModel 执行
+ *   commit）；空输入 = 默认消息（wui 侧套用）；Esc/关窗 = 取消，不
+ *   发送任何消息——与 authz 的「关窗 = 拒绝」语义不同，这里关窗仅
+ *   表示什么都不做。
  *
  * 键盘：Tab 循环焦点（原生），Esc 取消（= 关窗 = authz 拒绝）。
  * 决定经 background 的 `core-request` 中继到 viper-core；提示存活由
@@ -40,7 +45,8 @@ const client = new ViperClient(new BackgroundChannel());
 
 const params = new URLSearchParams(location.search);
 const promptId = params.get('req');
-const kind = params.get('kind') === 'pair' ? 'pair' : 'authz';
+const kindParam = params.get('kind');
+const kind = kindParam === 'pair' ? 'pair' : kindParam === 'git-commit' ? 'git-commit' : 'authz';
 
 function $(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -139,6 +145,29 @@ async function main(): Promise<void> {
     const panel = new PairPanel(client, { renderClients: renderPairClients });
     panel.start();
     window.addEventListener('unload', () => panel.stop());
+    return;
+  }
+
+  if (kind === 'git-commit') {
+    $('panel-git-commit').hidden = false;
+    const input = $('g-message') as HTMLInputElement;
+    let sent = false;
+    const submit = (): void => {
+      if (sent) return;
+      sent = true;
+      // 广播回 wui（GitButtonsModel.commit）；空 message 由 wui 套默认
+      // `viper: snapshot <ISO>`。wui 未开时无人接收，忽略即可。
+      void browser.runtime
+        .sendMessage({ type: 'viper:git-commit', message: input.value })
+        .catch(() => undefined)
+        .finally(() => window.close());
+    };
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') submit();
+    });
+    $('g-btn-cancel').addEventListener('click', () => window.close());
+    $('g-btn-ok').addEventListener('click', submit);
+    input.focus();
     return;
   }
 

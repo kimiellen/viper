@@ -95,8 +95,11 @@ describe('git buttons model', () => {
     const { core, view, model } = setup();
     await model.open();
     expect(view.states).toEqual({ commit: 'grey', push: 'grey', pull: 'grey' });
-    expect(opsOf(core, 'git-fetch')).toHaveLength(1);
-    expect(opsOf(core, 'git-sync-status')).toHaveLength(1);
+    const order = core.requests
+      .map((r) => r.op)
+      .filter((op) => op === 'git-fetch' || op === 'git-sync-status');
+    // 一次静默 fetch，随后一次本地 sync-status 校准——顺序固定。
+    expect(order).toEqual(['git-fetch', 'git-sync-status']);
   });
 
   it('open() is idempotent: a second call fires no further fetch', async () => {
@@ -183,6 +186,7 @@ describe('git buttons model', () => {
     await model.open();
     await model.push();
     expect(opsOf(core, 'git-push')).toHaveLength(1);
+    expect(opsOf(core, 'git-fetch')).toHaveLength(1); // 打开时那一次，不再自动联网
     expect(view.output).toContain('$ git push');
     expect(view.states.push).toBe('mauve'); // ahead reset by the push
     expect(view.states.pull).toBe('red'); // behind untouched

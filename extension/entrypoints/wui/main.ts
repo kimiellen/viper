@@ -5,6 +5,11 @@ import '../../lib/ui/base.css';
 import { BackupModel, type BackupView, type KeyValueStore } from '../../lib/backup';
 import { isError, ViperClient, type BookmarkDraft } from '../../lib/client';
 import { genPassword, genUsername } from '../../lib/generator';
+import {
+  GitButtonsModel,
+  type FlagStore,
+  type GitButtonsView,
+} from '../../lib/git-buttons';
 import { entryRef, ManageModel, type ManageMode, type ManageView } from '../../lib/manage-model';
 import type {
   ExposureMode,
@@ -60,6 +65,15 @@ class BackgroundChannel {
   }
 }
 
+const gitStore: FlagStore = {
+  async get(key: string): Promise<unknown> {
+    return (await browser.storage.local.get(key))[key];
+  },
+  async set(key: string, value: unknown): Promise<void> {
+    await browser.storage.local.set({ [key]: value });
+  },
+};
+
 const client = new ViperClient(new BackgroundChannel());
 
 // ---------- i18n ----------
@@ -97,7 +111,10 @@ const T = {
   passLen: { zh: '密码长度', en: 'Password length' },
   passSymbols: { zh: '包含符号', en: 'Include symbols' },
   lockNow: { zh: '立即锁定', en: 'Lock now' },
-  gitSettings: { zh: '⚙ Git 同步设置', en: '⚙ Git sync settings' },
+  git: { zh: 'Git', en: 'Git' },
+  gitCommit: { zh: '本地提交', en: 'Commit' },
+  gitPull: { zh: '拉取', en: 'Pull' },
+  gitPush: { zh: '推送', en: 'Push' },
   socketExpDisabled: { zh: '⛔ 禁止（默认）', en: '⛔ Disabled (default)' },
   socketExpAsk: { zh: '🔔 每次询问', en: '🔔 Ask every time' },
   socketExpAllowed: { zh: '✅ 允许指定客户端', en: '✅ Allow specific clients' },
@@ -140,8 +157,8 @@ const T = {
   },
   destroyOk: { zh: '清除', en: 'Clear' },
   backupDesc: {
-    zh: '导出为明文 JSON（用于本地 git 备份，配合 options 页手动 git 同步）。导入 = 全量恢复：清空本地后写入备份内容。',
-    en: 'Plaintext JSON export (for local git backup; manual git sync lives on the options page). Import = full restore.',
+    zh: '导出为明文 JSON（用于本地 git 备份，配合常规页 git 三按钮）。导入 = 全量恢复：清空本地后写入备份内容。',
+    en: 'Plaintext JSON export (for local git backup; the git buttons live in General). Import = full restore.',
   },
   lastExport: { zh: '最近明文导出', en: 'Latest plaintext export' },
   exportBtn: { zh: '⇓ 导出明文备份', en: '⇓ Export plaintext backup' },
@@ -287,6 +304,7 @@ let filtered: ListBookmark[] = [];
 let mainReady = false;
 let editing: string | null | false = false; // false=展示态；null=新建；否则为条目 id
 let prompts: PromptInfo[] = [];
+let gitModel: GitButtonsModel | null = null;
 
 /** 全局 tag / linkedInfo 去重视图（viper 无独立清单接口，从书签元数据聚合） */
 function globalTags(): Tag[] {
@@ -1168,6 +1186,31 @@ function numSetting(label: string, value: number, onSave: (v: number) => void, i
   return row;
 }
 
+/** 打开提交信息确认窗；确认窗经 `viper:git-commit` 消息回传 message。 */
+function openGitCommitWindow(): void {
+  void browser.windows.create({
+    url: browser.runtime.getURL('/confirm.html?kind=git-commit'),
+    type: 'popup',
+    width: 480,
+    height: 340,
+    focused: true,
+  });
+}
+
+/** 首次 open：校准 dirty + 唯一一次静默 fetch。 */
+function openGitOnStartup(): void {
+  const model = gitModel;
+  if (model) void model.open();
+}
+
+// 提交确认窗回传：空 message 由 GitButtonsModel 套默认 snapshot 消息。
+browser.runtime.onMessage.addListener((message) => {
+  if (message?.type === 'viper:git-commit' && typeof message.message === 'string') {
+    void gitModel?.commit(message.message);
+  }
+  return undefined;
+});
+
 function renderSettings(): void {
   // ---- general ----
   const g = $('#settings-general');
@@ -1194,6 +1237,43 @@ function renderSettings(): void {
   );
 
   g.append(divider());
+
+  // ---- git 三按钮（ADR-0002 修正：仅 commit/push/pull，别无其他 git 设置） ----
+  const gitRow = el('div', 'inline-field');
+  const gitCtrl = el('div', 'inline-ctrl');
+  const mkGitBtn = (label: string, onClick: () => void): HTMLButtonElement => {
+    const b = el('button', 'btn btn-ghost btn-sm git-btn grey', label) as HTMLButtonElement;
+    b.addEventListener('click', onClick);
+    return b;
+  };
+  const commitBtn = mkGitBtn(t('gitCommit'), () => gitModel?.requestCommit());
+  const pullBtn = mkGitBtn(t('gitPull'), () => void gitModel?.pull());
+  const pushBtn = mkGitBtn(t('gitPush'), () => void gitModel?.push());
+  gitCtrl.append(commitBtn, pullBtn, pushBtn);
+  gitRow.append(el('label', '', t('git')), gitCtrl);
+  const gitStatus = el('pre', 'git-status') as HTMLPreElement;
+  gitStatus.hidden = true;
+  g.append(gitRow, gitStatus);
+  g.append(divider());
+
+  const paintGit = (b: HTMLButtonElement, color: string): void => {
+    b.classList.remove('grey', 'mauve', 'red');
+    b.classList.add(color);
+    b.disabled = color === 'grey';
+  };
+  const gitView: GitButtonsView = {
+    setButtonStates: (states) => {
+      paintGit(commitBtn, states.commit);
+      paintGit(pushBtn, states.push);
+      paintGit(pullBtn, states.pull);
+    },
+    setOutput: (text) => {
+      gitStatus.textContent = text;
+      gitStatus.hidden = text === '';
+    },
+  };
+  if (gitModel) gitModel.setView(gitView);
+  else gitModel = new GitButtonsModel(client, gitStore, gitView, openGitCommitWindow);
 
   // 用户名生成器
   const userOut = el('input', 'input mono') as HTMLInputElement;
@@ -1267,11 +1347,6 @@ function renderSettings(): void {
     }),
   );
   g.append(lockBtn);
-
-  // Git 同步设置入口（viper 特有，options 页保留）
-  const gitBtn = el('button', 'btn btn-ghost btn-sm', t('gitSettings')) as HTMLButtonElement;
-  gitBtn.addEventListener('click', () => void browser.runtime.openOptionsPage());
-  g.append(gitBtn);
 
   renderSettingsTags();
   renderSettingsLinks();
@@ -2011,3 +2086,4 @@ renderResults();
 renderSettings();
 mainReady = true;
 void model.init();
+openGitOnStartup();

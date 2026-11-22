@@ -15,6 +15,16 @@
       #page-groups { display: none; }
       html[data-view='groups'] #page-bookmarks { display: none; }
       html[data-view='groups'] #page-groups { display: flex; }
+      /* Settings → 常规 的 git 三按钮：灰=不可用、紫=可安全操作、
+         红=有未提交改动 / 需要推拉。行内紧凑，输出作为状态行。 */
+      .git-btn.grey { color: var(--fg-muted); }
+      .git-btn.mauve { color: var(--cat-mauve); border-color: var(--cat-mauve); }
+      .git-btn.red { color: var(--cat-red); border-color: var(--cat-red); }
+      .git-status {
+        margin: 0; max-height: 4.5em; overflow: auto;
+        font-size: var(--text-sm); color: var(--fg-muted);
+        white-space: pre-wrap; word-break: break-all;
+      }
     </style>
   </head>
   <body>
