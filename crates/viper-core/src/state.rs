@@ -190,11 +190,7 @@ impl Core {
                     "viper-core: clients.json failed to load ({e}); \
                      failing closed: no client is served until the file is fixed"
                 );
-                (
-                    ClientRegistry::load(std::path::Path::new("/nonexistent"))
-                        .expect("missing file is an empty registry"),
-                    Some(e.to_string()),
-                )
+                (ClientRegistry::empty(store.dir()), Some(e.to_string()))
             }
         };
         let audit = match AuditLog::open(store.dir()) {
@@ -433,6 +429,13 @@ impl Core {
                 match &response {
                     Response::Accounts { accounts, .. } => {
                         for account in accounts {
+                            // Audit reference shape (spec story 25 wants
+                            // 条目引用-shaped references for secret reads):
+                            // accounts are not records and carry no record
+                            // name — within a bookmark the USERNAME is the
+                            // account's unique handle (SaveLogin updates a
+                            // repeated username in place), so the reference
+                            // is `<bookmark-id>/<username>`.
                             let reference = format!("{bookmark_id}/{}", account.username);
                             self.audit(client, &reference, "ok");
                         }

@@ -1,15 +1,12 @@
 //! viper-cli: the local client (GLOSSARY: client).
 //!
 //! Subcommands: `create` (first-run master password), `unlock`, `lock`,
-//! `get <条目引用>`, `list`, `pairing approve <fingerprint>`,
+//! `get <条目引用>`, `pairing list`, `pairing approve <fingerprint>`,
 //! `pairing revoke <fingerprint>`, `native-shim`. The master password is
 //! read from stdin (one line); `get` prints the secret on stdout.
 //!
 //! Pairing (DESIGN.md §3; ADR-0003): every cli identity is `get-exposed`
-//! (get by 条目引用 only). `create`/`unlock`/`lock`/`list` are `full`
-//! operations exercised through the shim/extension channel. The out-of-band
-//! `pairing approve` works while no client is approved yet (first-run
-//! bootstrap); afterwards it requires an approved `full` client.
+//! (get by 条目引用 only — no `list`, no management operations).
 //!
 //! Every invocation: load (or generate) the long-term X25519 identity
 //! (private key 0600), connect to the core's UDS socket, run the
@@ -43,7 +40,7 @@ const USAGE: &str = "usage:
   viper-cli lock                lock the vault (keys zeroed)
   viper-cli get [--wait N] <bookmark-id>/<record-name>   print the secret on stdout
                   (queues while locked or awaiting a 🔔 decision; --wait N bounds that to N seconds)
-  viper-cli list                list vault metadata (full capability only)
+  viper-cli pairing list                        list paired/pending clients (fingerprints, state, capability)
   viper-cli pairing approve <fingerprint>     approve a pending client (out-of-band)
   viper-cli pairing revoke <fingerprint>      revoke a client, effective immediately
   viper-cli native-shim         native messaging shim: stdio frames <-> UDS frames, verbatim";
@@ -80,6 +77,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
         },
         Some("lock") if args.len() == 1 => Request::Lock,
         Some("get") => parse_get_args(&args[1..])?,
+        // Deliberately NOT in the usage text: cli identities are
+        // get-exposed (ADR-0003), so `list` can never succeed here — the
+        // arm only forwards to the core for its clear capability error.
         Some("list") if args.len() == 1 => Request::List,
         Some("pairing") if args.len() == 3 && args[1] == "approve" => Request::ApproveClient {
             fingerprint: args[2].clone(),

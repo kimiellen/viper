@@ -97,6 +97,17 @@ impl ClientRegistry {
         self.clients.get(fingerprint)
     }
 
+    /// An empty registry bound to the data directory — the fail-closed
+    /// companion to [`ClientRegistry::load`]: when `clients.json` is
+    /// corrupt, the core keeps an empty in-memory registry (no client is
+    /// served) and never writes over the bad file.
+    pub fn empty(dir: &Path) -> Self {
+        ClientRegistry {
+            path: dir.join(CLIENTS_FILE),
+            clients: BTreeMap::new(),
+        }
+    }
+
     /// The capability of an approved client; `None` for unknown or
     /// pending clients.
     pub fn capability_of(&self, fingerprint: &str) -> Option<Capability> {
@@ -323,6 +334,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reg = ClientRegistry::load(dir.path()).unwrap();
         assert_eq!(reg.approved_count(), 0);
+    }
+
+    #[test]
+    fn empty_registry_serves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ClientRegistry::empty(dir.path());
+        assert_eq!(reg.approved_count(), 0);
+        assert_eq!(reg.get(FP_A), None);
+        assert_eq!(reg.capability_of(FP_A), None);
     }
 
     #[test]
