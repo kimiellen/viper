@@ -21,11 +21,11 @@ export default defineConfig({
     // 键位口径（用户拍板，与 vipper 相反）：Alt+J/K 切标签组、Alt+H/L 组内切标签。
     commands: {
       'open-launcher': {
-        suggested_key: { default: 'Alt+.' },
+        suggested_key: { default: 'Alt+Period' },
         description: '打开 wui 书签管理页（再按一次关闭）',
       },
       'open-groups': {
-        suggested_key: { default: 'Alt+,' },
+        suggested_key: { default: 'Alt+Comma' },
         description: '打开 wui 标签组视图（再按一次关闭）',
       },
       autofill: {
