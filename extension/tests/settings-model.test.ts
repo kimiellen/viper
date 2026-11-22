@@ -398,3 +398,96 @@ describe('account CRUD semantics (username is the per-bookmark handle)', () => {
     });
   });
 });
+
+// ── DOM-free view helpers (lib/settings-model.ts) ───────────────────────
+
+import {
+  abbrevFingerprint,
+  auditRows,
+  countLinkedInfoReferences,
+  countTagReferences,
+} from '../lib/settings-model';
+import type { AuditEntryInfo, ListBookmark } from '../lib/protocol';
+
+function bookmarkWith(partial: Partial<ListBookmark>): ListBookmark {
+  return {
+    bookmark_id: 'b',
+    title: 't',
+    remarks: '',
+    status: 'active',
+    tags: [],
+    linked_infos: [],
+    urls: [],
+    accounts: [],
+    records: [],
+    created_at: 1,
+    updated_at: 1,
+    last_used_at: 1,
+    ...partial,
+  };
+}
+
+describe('abbrevFingerprint', () => {
+  it('keeps the first 12 chars + ellipsis (prompt-banner pattern)', () => {
+    expect(abbrevFingerprint('0123456789abcdef')).toBe('0123456789ab…');
+    expect(abbrevFingerprint('short')).toBe('short');
+    expect(abbrevFingerprint('$core')).toBe('$core');
+  });
+});
+
+describe('reference counting for the delete-strips confirm dialog', () => {
+  const bookmarks = [
+    bookmarkWith({ bookmark_id: 'b1', tags: [{ id: 't1', name: 'work', color: 'blue' }] }),
+    bookmarkWith({
+      bookmark_id: 'b2',
+      tags: [
+        { id: 't1', name: 'work', color: 'blue' },
+        { id: 't2', name: 'play', color: 'red' },
+      ],
+      linked_infos: [{ id: 'l1', name: 'backup', value: 'v' }],
+    }),
+    bookmarkWith({ bookmark_id: 'b3' }),
+  ];
+
+  it('counts the bookmarks referencing a tag / linked info', () => {
+    expect(countTagReferences(bookmarks, 't1')).toBe(2);
+    expect(countTagReferences(bookmarks, 't2')).toBe(1);
+    expect(countTagReferences(bookmarks, 'nope')).toBe(0);
+    expect(countLinkedInfoReferences(bookmarks, 'l1')).toBe(1);
+    expect(countLinkedInfoReferences(bookmarks, 'nope')).toBe(0);
+  });
+});
+
+describe('auditRows (audit-log view-model)', () => {
+  const entries: AuditEntryInfo[] = [
+    {
+      time: new Date(2026, 10, 22, 9, 5).getTime(),
+      client: '0123456789abcdef',
+      reference: 'b/api-key',
+      result: 'ok',
+    },
+    { time: new Date(2026, 10, 22, 9, 4).getTime(), client: '$core', reference: '$auto-archive', result: 'archived:2' },
+    { time: new Date(2026, 10, 22, 9, 3).getTime(), client: 'fp-cli', reference: 'b/ssh', result: 'denied' },
+  ];
+
+  it('formats the time, abbreviates fingerprints, flags failures', () => {
+    const rows = auditRows(entries);
+    expect(rows).toEqual([
+      {
+        time: '2026-11-22 09:05',
+        client: '0123456789ab…',
+        reference: 'b/api-key',
+        result: 'ok',
+        ok: true,
+      },
+      {
+        time: '2026-11-22 09:04',
+        client: '$core',
+        reference: '$auto-archive',
+        result: 'archived:2',
+        ok: true,
+      },
+      { time: '2026-11-22 09:03', client: 'fp-cli', reference: 'b/ssh', result: 'denied', ok: false },
+    ]);
+  });
+});
