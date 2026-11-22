@@ -62,6 +62,13 @@ export type Request =
   | { op: 'approve-client'; fingerprint: string }
   | { op: 'revoke-client'; fingerprint: string }
   /**
+   * List the pairing registry (fingerprints, names, states,
+   * capabilities) so the user can discover pending fingerprints to
+   * approve (`viper-cli pairing list`). Like the other pairing
+   * administration ops, accepted from ANY same-UID local client.
+   */
+  | { op: 'list-clients' }
+  /**
    * 🔔 prompt channel (spec story 22; ticket 07): the extension POLLS the
    * prompts awaiting a user decision, then answers each with
    * `resolve-prompt`. (`full` capability only.)
@@ -242,8 +249,20 @@ export interface ListBookmark {
   last_used_at: number;
 }
 
-/** One pending 🔔 exposure prompt (mirrors wire.rs `PromptInfo`). */
-export interface PromptInfo {
+/**
+ * One registered client in a `clients` response (mirrors wire.rs
+ * `ClientInfo`): a read-only projection of the pairing registry.
+ * `state` is `pending` or `approved`; `capability` (`full` /
+ * `get-exposed`) is present only once approved.
+ */
+export interface ClientInfo {
+  fingerprint: string;
+  name: string;
+  state: string;
+  capability?: string;
+}
+
+/** One pending 🔔 exposure prompt (mirrors wire.rs `PromptInfo`). */export interface PromptInfo {
   /** Handle for `resolve-prompt`. */
   id: string;
   /** Requesting client's fingerprint. */
@@ -261,6 +280,8 @@ export type Response =
   | { result: 'put-secret'; reference: string }
   | { result: 'secret'; reference: string; content: string }
   | { result: 'list'; bookmarks: ListBookmark[] }
+  /** `list-clients` succeeded: the pairing registry (wire.rs ClientInfo). */
+  | { result: 'clients'; clients: ClientInfo[] }
   | { result: 'bookmark-created'; bookmark_id: string }
   | { result: 'record-created'; reference: string }
   /** Git state: repo initialized? remote configured (its URL)? */
