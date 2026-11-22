@@ -1751,12 +1751,12 @@ function renderSettingsLinks(): void {
       nameIn.select();
     });
     edit.disabled = !writable;
+    const linkRefCount = countLinkedInfoReferences(model.bookmarks(), l.id);
     const del = ghostBtn('✕', '删除', () => {
       void (async () => {
-        const n = countLinkedInfoReferences(model.bookmarks(), l.id);
         const ok = await confirmDialog({
           title: T.delLinkTitle[lang](l.name),
-          body: T.delLinkBody[lang](n),
+          body: T.delLinkBody[lang](),
           okLabel: t('delOk'),
         });
         if (!ok) return;
@@ -1769,7 +1769,11 @@ function renderSettingsLinks(): void {
         await model.init();
       })();
     });
-    del.disabled = !writable;
+    del.disabled = !writable || linkRefCount > 0;
+    if (linkRefCount > 0) del.title = T.linkInUse[lang](linkRefCount);
+    if (linkRefCount > 0) {
+      actions.append(el('span', 'row-hint', T.linkInUse[lang](linkRefCount)));
+    }
     del.style.color = 'var(--danger)';
     actions.append(edit, del);
     rowEl.append(actions);
@@ -2688,9 +2692,21 @@ const GATE_TEXT = {
 } as const;
 
 type GateMode = 'loading' | 'setup' | 'unlock' | 'pairing' | 'error';
-let gateMode: GateMode = 'loading';
+/** The gate's current mode, plus `closed` once the overlay is done (an
+ *  already-unlocked vault never passes through a gate). */
+type GateState = GateMode | 'closed';
+let gateMode: GateState = 'loading';
 /** Loading-gate watchdog: a dead background/core must not spin forever. */
 let loadingTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Cancel the watchdog: call whenever the gate leaves the loading state
+ *  without passing through showGate (e.g. an already-unlocked vault). */
+function clearLoadingWatchdog(): void {
+  if (loadingTimer !== null) {
+    clearTimeout(loadingTimer);
+    loadingTimer = null;
+  }
+}
 
 function gateApplyLang(): void {
   applyStaticLang(lang, overlay);
@@ -2747,13 +2763,10 @@ async function gateSubmit(): Promise<void> {
 
 function showGate(mode: GateMode, errorText = ''): void {
   gateMode = mode;
-  if (loadingTimer !== null) {
-    clearTimeout(loadingTimer);
-    loadingTimer = null;
-  }
+  clearLoadingWatchdog();
   if (mode === 'loading') {
     loadingTimer = setTimeout(() => {
-      if (gateMode === 'loading') {
+      if (gateMode === 'loading' && !overlay.hidden) {
         showGate(
           'error',
           '连接 viper-core 超时。请确认 core 正在运行（systemctl --user status viper-core），然后重试；扩展刚更新后也需要重新加载。',
@@ -2874,6 +2887,11 @@ function handleMode(mode: ManageMode): void {
     case 'unlocked':
       $('#lock-hint').hidden = true;
       setWritable(true);
+      // The gate is done: leaving gateMode on 'loading' would make the
+      // watchdog fire a spurious error while the user browses (already
+      // unlocked vaults skip the unlock gate entirely).
+      clearLoadingWatchdog();
+      gateMode = 'closed';
       overlay.hidden = true;
       break;
     case 'error':
