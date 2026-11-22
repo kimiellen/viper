@@ -66,7 +66,7 @@ fn envelope_is_self_describing_v2() {
     let env = crypto::encrypt_field(&key, b"x").unwrap();
     assert_eq!(env.enc(), "v2");
     assert_eq!(
-        env.nonce_len(),
+        env.nonce_len().unwrap(),
         24,
         "XChaCha20-Poly1305 uses a 192-bit nonce"
     );
@@ -85,7 +85,7 @@ fn nonces_are_random_per_encryption() {
 fn tampered_ciphertext_fails_loudly() {
     let key = test_key();
     let env = crypto::encrypt_field(&key, b"attack at dawn").unwrap();
-    let mut data = env.data_bytes();
+    let mut data = env.data_bytes().unwrap();
     data[0] ^= 0x01;
     let tampered = EncryptedEnvelope::from_parts(env.enc(), env.nonce_b64(), &data).unwrap();
     assert!(matches!(
@@ -98,10 +98,10 @@ fn tampered_ciphertext_fails_loudly() {
 fn tampered_nonce_fails_loudly() {
     let key = test_key();
     let env = crypto::encrypt_field(&key, b"attack at dawn").unwrap();
-    let mut nonce = env.nonce_bytes();
+    let mut nonce = env.nonce_bytes().unwrap();
     nonce[0] ^= 0x01;
     let tampered =
-        EncryptedEnvelope::from_raw_parts(env.enc().to_string(), nonce, env.data_bytes()).unwrap();
+        EncryptedEnvelope::from_raw_parts(env.enc().to_string(), nonce, env.data_bytes().unwrap()).unwrap();
     assert!(matches!(
         crypto::decrypt_field(&key, &tampered),
         Err(Error::Decryption)
@@ -127,10 +127,40 @@ fn unknown_envelope_version_is_rejected() {
     let key = test_key();
     let env = crypto::encrypt_field(&key, b"x").unwrap();
     let future =
-        EncryptedEnvelope::from_raw_parts("v99".to_string(), env.nonce_bytes(), env.data_bytes())
+        EncryptedEnvelope::from_raw_parts("v99".to_string(), env.nonce_bytes().unwrap(), env.data_bytes().unwrap())
             .unwrap();
     assert!(matches!(
         crypto::decrypt_field(&key, &future),
         Err(Error::UnsupportedEnvelope(_))
+    ));
+}
+
+/// Iron rule 1 (spec §Testing Decisions "no panic"): a syntactically
+/// valid `$enc` envelope with corrupt base64 — exactly what a hand-merge
+/// or disk corruption leaves in vault.json — must surface as a parse
+/// ERROR at every access, never as a panic.
+#[test]
+fn corrupt_envelope_accessors_error_instead_of_panicking() {
+    // Garbage base64 in both fields (deserialized from disk, so the
+    // validating constructors never ran).
+    let env: EncryptedEnvelope =
+        serde_json::from_str(r#"{"$enc":"v2","nonce":"!!!","data":"???"}"#).unwrap();
+    assert!(env.nonce_bytes().is_err());
+    assert!(env.data_bytes().is_err());
+    assert!(env.validate().is_err());
+    let key = test_key();
+    assert!(matches!(
+        crypto::decrypt_field(&key, &env),
+        Err(Error::Parse(_))
+    ));
+
+    // Valid base64 but the nonce decodes to the wrong length.
+    let env: EncryptedEnvelope =
+        serde_json::from_str(r#"{"$enc":"v2","nonce":"AAAA","data":"AAAA"}"#).unwrap();
+    assert!(env.nonce_bytes().is_err());
+    assert!(env.validate().is_err());
+    assert!(matches!(
+        crypto::decrypt_field(&key, &env),
+        Err(Error::Parse(_))
     ));
 }

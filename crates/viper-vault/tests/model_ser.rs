@@ -305,3 +305,63 @@ fn parse_rejects_unsupported_header_version() {
     s = s.replace("\"version\": 1", "\"version\": 99");
     assert!(matches!(ser::parse(&s), Err(Error::Parse(_))));
 }
+
+/// Iron rule 1, hardened (review fix 3): a syntactically VALID vault.json
+/// whose `$enc` envelopes carry corrupt base64 / wrong-length nonces must
+/// be rejected AT PARSE TIME — the daemon enters the read-only error
+/// state at boot instead of panicking at the first decrypt.
+#[test]
+fn parse_rejects_corrupt_envelopes() {
+    let (mut vault, key) = test_vault();
+    let mut b = bookmark("b-id", "beta");
+    b.accounts.push(Account {
+        username: "alice".to_string(),
+        password: crypto::encrypt_field(&key, b"pw").unwrap(),
+    });
+    b.records.push(VaultRecord::secret(
+        "api-key",
+        crypto::encrypt_field(&key, b"sk").unwrap(),
+    ));
+    b.records.push(VaultRecord::ssh_key(
+        "deploy",
+        crypto::encrypt_field(&key, b"private").unwrap(),
+        "ssh-ed25519 AAAA",
+        "",
+    ));
+    vault.add_bookmark(b).unwrap();
+    let good = ser::serialize(&vault).unwrap();
+    assert!(ser::parse(&good).is_ok(), "the sane vault parses");
+
+    // Every envelope location, with bad base64 and (for the nonce) a
+    // valid-base64 value of the wrong length.
+    for pointer in [
+        "/bookmarks/0/accounts/0/password/nonce",
+        "/bookmarks/0/accounts/0/password/data",
+        "/bookmarks/0/records/0/content/nonce",
+        "/bookmarks/0/records/0/content/data",
+        "/bookmarks/0/records/1/privateKey/nonce",
+        "/bookmarks/0/records/1/privateKey/data",
+    ] {
+        let mut doc: serde_json::Value = serde_json::from_str(&good).unwrap();
+        *doc.pointer_mut(pointer).unwrap() = serde_json::Value::String("!!!not-base64!!!".into());
+        let text = serde_json::to_string_pretty(&doc).unwrap();
+        assert!(
+            matches!(ser::parse(&text), Err(Error::Parse(_))),
+            "{pointer} with bad base64 must fail at parse time"
+        );
+    }
+    // A nonce that is valid base64 but not 24 bytes.
+    for pointer in [
+        "/bookmarks/0/accounts/0/password/nonce",
+        "/bookmarks/0/records/0/content/nonce",
+        "/bookmarks/0/records/1/privateKey/nonce",
+    ] {
+        let mut doc: serde_json::Value = serde_json::from_str(&good).unwrap();
+        *doc.pointer_mut(pointer).unwrap() = serde_json::Value::String("AAAA".into());
+        let text = serde_json::to_string_pretty(&doc).unwrap();
+        assert!(
+            matches!(ser::parse(&text), Err(Error::Parse(_))),
+            "{pointer} with a wrong-length nonce must fail at parse time"
+        );
+    }
+}

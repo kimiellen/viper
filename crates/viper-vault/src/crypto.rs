@@ -175,22 +175,36 @@ impl EncryptedEnvelope {
     }
 
     /// Decoded nonce length in bytes (24 for XChaCha20-Poly1305).
-    pub fn nonce_len(&self) -> usize {
-        self.nonce_bytes().len()
+    pub fn nonce_len(&self) -> Result<usize> {
+        Ok(self.nonce_bytes()?.len())
     }
 
-    /// Decoded nonce bytes.
-    pub fn nonce_bytes(&self) -> [u8; NONCE_LEN] {
+    /// Decoded nonce bytes. Never panics (spec §Testing Decisions):
+    /// envelopes are untrusted input when they come from disk, so a
+    /// corrupt one is an [`Error::Parse`], surfaced at load time (iron
+    /// rule 1) rather than crashing the daemon at first decrypt.
+    pub fn nonce_bytes(&self) -> Result<[u8; NONCE_LEN]> {
         let raw = B64
             .decode(&self.nonce)
-            .expect("envelope nonce is valid base64");
-        raw.try_into().expect("envelope nonce is 24 bytes")
+            .map_err(|e| Error::Parse(format!("envelope nonce is not valid base64: {e}")))?;
+        raw.try_into()
+            .map_err(|_| Error::Parse(format!("envelope nonce must decode to {NONCE_LEN} bytes")))
     }
 
-    /// Decoded ciphertext bytes.
-    pub fn data_bytes(&self) -> Vec<u8> {
+    /// Decoded ciphertext bytes; fallible like [`Self::nonce_bytes`].
+    pub fn data_bytes(&self) -> Result<Vec<u8>> {
         B64.decode(&self.data)
-            .expect("envelope data is valid base64")
+            .map_err(|e| Error::Parse(format!("envelope data is not valid base64: {e}")))
+    }
+
+    /// Structural validation (iron rule 1): the envelope must carry valid
+    /// base64 with a 24-byte nonce. [`crate::ser::parse`] runs this on
+    /// every envelope at load time so a corrupt vault.json stalls the
+    /// core into its read-only error state instead of panicking later.
+    pub fn validate(&self) -> Result<()> {
+        self.nonce_bytes()?;
+        self.data_bytes()?;
+        Ok(())
     }
 
     /// Build an envelope from a version tag, base64 nonce, and raw ciphertext.
@@ -268,9 +282,9 @@ pub fn decrypt_field(key: &VaultKey, env: &EncryptedEnvelope) -> Result<Zeroizin
     }
     let cipher = XChaCha20Poly1305::new_from_slice(key.inner.expose_secret())
         .map_err(|e| Error::KeyDerivation(e.to_string()))?;
-    let nonce_bytes = env.nonce_bytes();
+    let nonce_bytes = env.nonce_bytes()?;
     let nonce = XNonce::from_slice(&nonce_bytes);
-    let data = Zeroizing::new(env.data_bytes());
+    let data = Zeroizing::new(env.data_bytes()?);
     let plaintext = cipher
         .decrypt(nonce, &**data)
         .map_err(|_| Error::Decryption)?;

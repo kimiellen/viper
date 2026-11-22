@@ -3486,6 +3486,64 @@ mod tests {
         );
     }
 
+    /// Review fix 3 (spec §Testing Decisions "no panic", iron rule 1): a
+    /// SYNTACTICALLY valid vault.json whose `$enc` envelope is corrupt
+    /// (bad base64 / wrong nonce length) must stall at LOAD — boot enters
+    /// the read-only error state and no operation (unlock attempt, get,
+    /// export) can panic. Before the fix the envelope's `.expect(...)`
+    /// panicked the daemon at first decrypt.
+    #[test]
+    fn corrupt_envelope_boots_read_only_and_nothing_panics() {
+        let (mut core, dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        assert!(matches!(
+            put(&mut core, &fp, "b", "n", "v"),
+            Response::PutSecret { .. }
+        ));
+        drop(core);
+
+        // Corrupt the secret record's envelope: valid JSON, garbage base64.
+        let path = dir.path().join("vault.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        *doc.pointer_mut("/bookmarks/0/records/0/content/nonce").unwrap() =
+            serde_json::Value::String("!!!not-base64!!!".into());
+        let corrupted = serde_json::to_string_pretty(&doc).unwrap();
+        std::fs::write(&path, &corrupted).unwrap();
+
+        let store = VaultStore::open(dir.path()).unwrap();
+        let mut core = Core::boot(store, KdfParams::for_testing());
+        assert_eq!(core.state(), VaultState::Corrupt);
+        for request in [
+            Request::Unlock {
+                master_password: "pw".into(),
+            },
+            Request::Get {
+                reference: "x/y".into(),
+                wait_seconds: None,
+            },
+            Request::ExportPlaintext,
+            Request::Create {
+                master_password: "pw".into(),
+            },
+        ] {
+            assert!(
+                matches!(
+                    core.handle(&request, &fp),
+                    Response::Error {
+                        code: ErrorCode::Corrupt,
+                        ..
+                    }
+                ),
+                "{request:?} must hit the read-only error state"
+            );
+        }
+        // Iron rule 1: the bad file is never overwritten.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupted);
+    }
+
     #[test]
     fn reboot_recovers_persisted_vault_locked() {
         let dir = tempfile::tempdir().unwrap();
