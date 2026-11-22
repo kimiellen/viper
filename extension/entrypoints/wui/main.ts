@@ -1681,13 +1681,17 @@ function renderSettingsLinks(): void {
   box.append(list);
 }
 
-/** 已配对客户端（list-clients 任意状态可读；revoke 即撤；批准在 CLI 侧） */
+/** 已配对客户端（list-clients 任意状态可读；revoke 即撤；批准在 CLI 侧）
+ *  异步渲染带世代号：renderSettings 频繁重入时只有最后一次结果落到 DOM。 */
+let clientsRenderSeq = 0;
 async function renderSettingsClients(): Promise<void> {
+  const seq = ++clientsRenderSeq;
+  const res = await client.listClients();
+  if (seq !== clientsRenderSeq) return;
   const box = $('#settings-clients');
   box.innerHTML = '';
   const list = el('div', 'rlist');
   list.id = 'settings-client-list';
-  const res = await client.listClients();
   const clients = res.result === 'clients' ? res.clients : [];
   if (clients.length === 0) list.append(el('div', 'none', t('empty')));
   for (const c of clients) {
@@ -1727,10 +1731,15 @@ async function renderSettingsClients(): Promise<void> {
   box.append(list, el('div', 'none', t('clientsCliHint')));
 }
 
-/** 审计日志（read-audit 任意状态可读；上限选择 + 手动刷新；最新在前） */
+/** 审计日志（read-audit 任意状态可读；上限选择 + 手动刷新；最新在前）
+ *  与客户端表同样带世代号，避免并发渲染叠行。 */
 let auditLimit = 200;
+let auditRenderSeq = 0;
 
 async function renderSettingsAudit(): Promise<void> {
+  const seq = ++auditRenderSeq;
+  const res = await client.readAudit(auditLimit);
+  if (seq !== auditRenderSeq) return;
   const box = $('#settings-audit');
   box.innerHTML = '';
   const controls = el('div', 'gen-row');
@@ -1746,14 +1755,11 @@ async function renderSettingsAudit(): Promise<void> {
   const list = el('div', 'rlist');
   list.id = 'settings-audit-list';
   box.append(list);
-  const res = await client.readAudit(auditLimit);
   if (res.result !== 'audit') {
-    list.innerHTML = '';
     list.append(el('div', 'none', isError(res) ? res.message : t('auditEmpty')));
     return;
   }
   const rows = auditRows(res.entries);
-  list.innerHTML = '';
   if (rows.length === 0) list.append(el('div', 'none', t('auditEmpty')));
   for (const r of rows) {
     const rowEl = el('div', 'rlist-row');
