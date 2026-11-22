@@ -432,67 +432,183 @@ tbody tr.row-selected {
 .msg-row .ok { color: var(--fg-muted); white-space: pre-wrap; }
 .msg-row .bad { color: var(--danger); white-space: pre-wrap; }
 
-/* ===== wui groups 视图（chips + 管理面板 + 书签搜索栏） ===== */
-#page-groups { flex-direction: column; }
-.gp-chips { gap: var(--space-2); }
+/* ===== groups 视图（Feature 3：标签组管理页，vipper 同构移植） =====
+   三段式：顶部 chips 行（占满整行，行尾新建按钮）
+   → 下方左右平分（左 = 选中组管理栏，右 = 书签搜索栏）。
+   两栏顶边平齐；chip → 管理栏的连接折线走在 chips 行与两栏之间的空档里；
+   连接线与管理栏边框用选中组颜色（JS 内联 var(--cat-*)，跟随主题）。 */
+.page-groups { height: 100%; display: flex; flex-direction: column; position: relative; }
+.gp-chips-row {
+  flex: none; display: flex; align-items: center; gap: var(--space-2);
+  /* 行高固定 = 上下留白 + 内容 39px（.btn 高度）：新建组表单展开/收起时内容高度
+     不应改变行高，否则下方管理栏与搜索栏的顶边会跟着下移/上移 */
+  height: calc(var(--space-3) + 39px + var(--space-5));
+  /* 底部留白即连接区：chip 下沿 4px（.gp-chips 的内边距）+ 此处 20px = 24px，
+     连接折线的水平段落在其中线，上下两段竖线等长（各 12px） */
+  padding: var(--space-3) var(--space-4) var(--space-5);
+}
+.gp-chips {
+  flex: 1; min-width: 0; display: flex; gap: var(--space-2);
+  overflow-x: auto; scrollbar-width: none; padding: var(--space-1) 0;
+}
+.gp-chips::-webkit-scrollbar { display: none; }
+/* 溢出时左右边缘渐隐（由 JS 按 scrollWidth 切换） */
+.gp-chips.overflowing {
+  mask-image: linear-gradient(to right, transparent, #000 32px, #000 calc(100% - 32px), transparent);
+}
 .gp-chip {
-  display: inline-flex; align-items: center; padding: var(--space-1) var(--space-3);
-  border-radius: 999px; border: 1px solid var(--border); color: var(--fg-dim, var(--fg));
-  font: inherit; background: transparent; cursor: pointer; user-select: none;
+  flex: none; display: inline-flex; align-items: center;
+  padding: var(--space-1) var(--space-3); border-radius: var(--radius-md);
+  border: 1px solid transparent; cursor: pointer; user-select: none;
+  font-size: var(--text-sm); white-space: nowrap;
 }
-.gp-chip:hover { background: var(--bg-subtle); }
-.gp-chip.on { border-color: var(--accent); color: var(--accent); }
-.gp-chip-new { color: var(--fg-muted); padding: var(--space-1) var(--space-2); }
+.gp-chip.selected { border-color: currentColor; font-weight: var(--weight-semibold); }
+/* chips 长按拖动：与左栏条目同一套动画语言（浮起 + 让位 + 吸附） */
+.gp-chips.dragging { cursor: grabbing; }
+.gp-chips.dragging .gp-chip { transition: transform 150ms ease; }
+.gp-chip.dragging {
+  position: fixed; z-index: 40; margin: 0; pointer-events: none;
+  border-color: var(--accent); box-shadow: var(--shadow-lg);
+  cursor: grabbing; user-select: none; will-change: transform;
+}
+.gp-chips.dragging .gp-chip.dragging { transition: none; }
+/* 新建组内联表单：名称输入 + 9 色圆点 + ✓/✕
+   高度锁定为 .btn 的高度（8px*2 padding + 1.5 行高*14px 字号 + 2px 边框 = 39px）：
+   表单比说明按钮高的话，展开/收起会把下方管理栏和搜索栏顶下去 1.4px */
+#gp-new { display: flex; align-items: center; gap: var(--space-2); height: 39px; }
+#gp-new-name { width: 140px; }
+/* 输入框跟随表单高度；padding 收到 7px 才放得下 14px 文字的行高，不裁字 */
+#gp-new .input { height: 100%; padding-block: 7px; }
+#gp-new-colors { display: flex; align-items: center; gap: var(--space-1); }
+/* 编辑选中组：与 #gp-new 同构（组名 140px + 单行 9 色 + ✓/✕），在 ✎ 左侧展开 */
+#gp-edit { display: flex; align-items: center; gap: var(--space-1); flex: none; }
+#gp-edit-name { width: 140px; flex: none; }
+#gp-edit .input { height: 31px; padding-block: 4px; }
+#gp-edit .gp-dot { width: 14px; height: 14px; }
+#gp-edit .btn-sm { padding-inline: var(--space-1); min-width: 24px; }
+#gp-edit-colors { display: flex; align-items: center; gap: 3px; flex: none; }
+/* 窄窗口：Add Tab 收成 ＋ 图标，9 色点再收一档，保证 ✎/删除仍在行内 */
+@media (max-width: 1160px) {
+  #gp-edit { gap: 2px; }
+  #gp-edit .gp-dot { width: 12px; height: 12px; }
+  #gp-edit-colors { gap: 2px; }
+  #gp-edit .btn-sm { min-width: 22px; padding-inline: 3px; }
+  .gp-head-row.editing #gp-add-tab { font-size: 0; padding-inline: var(--space-2); }
+  .gp-head-row.editing #gp-add-tab::before { content: '＋'; font-size: var(--text-sm); }
+}
 .gp-dot {
-  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-  margin-right: var(--space-1); flex-shrink: 0;
+  position: relative;
+  width: 18px; height: 18px; border-radius: var(--radius-full);
+  border: 2px solid transparent; padding: 0; cursor: pointer; flex: none;
 }
-.gp-body { display: flex; gap: var(--space-4); flex: 1; min-height: 0; }
-.gp-main { flex: 1; min-width: 0; overflow-y: auto; }
-.gp-side { width: 320px; flex-shrink: 0; display: flex; flex-direction: column; gap: var(--space-2); }
-.gp-results { flex: 1; min-height: 0; overflow-y: auto; }
-.gp-head { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-2); }
-.gp-title { font-size: var(--text-lg); margin: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.gp-head .danger { color: var(--danger); }
-.gp-colors { display: flex; gap: var(--space-1); margin-bottom: var(--space-3); }
-.gp-color {
-  width: 20px; height: 20px; padding: 0; border-radius: 50%;
-  border: 2px solid transparent; cursor: pointer;
+/* 选中：白描边 + 高对比 ✓（不同底色上都清楚），不再依赖难辨的边框色差 */
+.gp-dot.on { border-color: var(--fg); }
+.gp-dot.on::after {
+  content: '✓'; position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: var(--weight-bold); line-height: 1;
+  color: #fff;
+  text-shadow: 0 0 2px rgb(0 0 0 / 85%), 0 1px 2px rgb(0 0 0 / 70%);
+  pointer-events: none;
 }
-.gp-color.on { border-color: var(--fg); }
-.gp-form { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; margin-bottom: var(--space-3); }
-.gp-form .input { width: 220px; }
-.gp-swatches { display: flex; gap: var(--space-1); }
-.gp-entries { display: flex; flex-direction: column; gap: var(--space-1); }
+#gp-edit .gp-dot.on::after { font-size: 10px; }
+.gp-main {
+  flex: 1; min-height: 0; display: grid;
+  /* 两栏恒等切分：minmax(0,1fr) 让内容再长也撑不宽那一栏 */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-4);
+  padding: 0 var(--space-4) var(--space-4);
+}
+.gp-left { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+/* 连接折线覆盖层：铺满 groups 页面、不参与布局也不吃事件。
+   路径固定为 chip 底中 → 空档中线 → 管理栏顶边中点，chips 溢出到右半区时也不会被左栏截断。
+   线宽取 1（与 .gp-panel 边框一致，见 polyline 上的 stroke-width）。 */
+.gp-link { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.gp-link[hidden] { display: none; }
+.gp-panel {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  background: var(--bg-raised); border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.gp-panel-head {
+  flex: none; display: flex; flex-direction: column; gap: var(--space-2);
+  padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border);
+}
+.gp-head-row {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: var(--space-2); min-height: 31px; /* 与编辑表单同高，展开时下方内容不下移 */
+}
+/* ✎ 与删除作为一组紧挨着；编辑表单固定宽度、靠右展开并盖住这两个按钮 */
+.gp-head-actions {
+  display: flex; align-items: center; justify-content: flex-end;
+  gap: var(--space-1); flex: 1; min-width: 0; order: 2;
+}
+.gp-head-row.editing #gp-edit-group,
+.gp-head-row.editing #gp-del-group { display: none; }
+#gp-add-menu { display: flex; gap: var(--space-2); margin-top: var(--space-2); }
+#gp-edit-group { font-size: 16px; line-height: 1; }
+#gp-edit-group:hover { color: var(--accent); background: var(--accent-soft); }
+.gp-head-hint { margin-right: auto; font-size: var(--text-xs); color: var(--warning); }
+.gp-entries { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-2); }
+/* 条目行：favicon + 标题/url 两行 + 锁定/删除按钮；长按进入拖动 */
 .gp-entry {
   display: flex; align-items: center; gap: var(--space-2);
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border); border-radius: var(--radius-md);
+  padding: var(--space-2); margin-bottom: var(--space-2);
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-md);
 }
-.gp-entry-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.gp-entry:hover { background: var(--bg-subtle); }
+/* 拖动中：其余条目由 JS 写 translateY 让出空档，过渡给出“往下滑动”的手感 */
+.gp-entries.dragging { cursor: grabbing; }
+.gp-entries.dragging .gp-entry { transition: transform 150ms ease; }
+/* 被拖起的条目：脱离文档流跟随指针，抬高（阴影 + 微放大）表现“悬空” */
+.gp-entry.dragging {
+  position: fixed; z-index: 40; margin: 0; pointer-events: none;
+  border-color: var(--accent); box-shadow: var(--shadow-lg);
+  background: var(--bg-raised);
+  cursor: grabbing; user-select: none; will-change: transform;
+}
+.gp-entries.dragging .gp-entry.dragging { transition: none; }
+.gp-entry-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .gp-entry-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gp-entry-url {
-  font-size: var(--text-sm); color: var(--fg-muted);
+  font-size: var(--text-xs); color: var(--fg-muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.gp-entry-btn {
-  padding: 0 var(--space-1); font: inherit; cursor: pointer; color: var(--fg-muted);
-  background: transparent; border: 1px solid var(--border); border-radius: var(--radius-sm);
+.gp-entry-btn, .icon-btn {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  background: none; border: none; cursor: pointer; line-height: 0;
+  color: var(--fg-muted); padding: var(--space-1); border-radius: var(--radius-sm);
 }
-.gp-entry-btn.on { color: var(--accent); border-color: var(--accent); }
+.gp-entry-btn:hover, .icon-btn:hover { color: var(--fg); background: var(--bg-hover); }
+.gp-entry-lock.on { color: var(--accent); }
+.gp-entry-del:hover { color: var(--danger); }
+.gp-del-group:hover { color: var(--danger); background: var(--danger-soft); }
+/* 手动添加条目内联表单 */
+.gp-add-form {
+  display: flex; align-items: center; gap: var(--space-2);
+  padding: var(--space-2); margin-bottom: var(--space-2);
+  background: var(--bg); border: 1px dashed var(--border-strong); border-radius: var(--radius-md);
+}
+.gp-add-form .input { min-width: 0; }
+/* 右栏：整体带边框（参考 wui results 栏），边框包住搜索结果 + 搜索输入框 + TAGS/LINS */
+.gp-right {
+  display: flex; flex-direction: column; gap: var(--space-2);
+  min-height: 0; min-width: 0;
+  background: var(--bg-raised); border: 1px solid var(--border);
+  border-radius: var(--radius-md); padding: var(--space-2) var(--space-3) var(--space-3);
+}
+.gp-filter-row { flex: none; display: flex; gap: var(--space-2); align-items: center; }
+.gp-filter-row #gp-search { flex: 1; min-width: 0; }
+.gp-results { flex: 1; min-height: 0; overflow-y: auto; }
+/* 右栏搜索结果行：点击/回车加入当前组 */
 .gp-result {
-  display: flex; flex-direction: column; cursor: pointer;
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid transparent; border-radius: var(--radius-md);
+  display: flex; align-items: center; gap: var(--space-2);
+  padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); cursor: pointer;
 }
 .gp-result:hover { background: var(--bg-subtle); }
-.gp-result.on { border-color: var(--accent); }
+.gp-result.selected { background: var(--accent-soft); }
+.gp-result-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .gp-result-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gp-result-url {
-  font-size: var(--text-sm); color: var(--fg-muted);
+  font-size: var(--text-xs); color: var(--fg-muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-@media (max-width: 900px) {
-  .gp-body { flex-direction: column; }
-  .gp-side { width: 100%; }
 }
