@@ -9,7 +9,7 @@
 
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use viper_vault::channel;
 use viper_vault::crypto::KdfParams;
@@ -18,7 +18,7 @@ use viper_vault::wire::{Request, Response};
 use viper_vault::{paths, Error};
 
 use crate::peers;
-use crate::state::Core;
+use crate::state::{Core, GetAttempt};
 
 /// Environment variable selecting the lighter, test-only KDF profile
 /// (`KdfParams::for_testing`). Production runs must leave it unset; anyone
@@ -30,6 +30,34 @@ pub const KDF_PROFILE_ENV: &str = "VIPER_KDF_PROFILE";
 /// (milliseconds; default 1000). Test-only knob, same accepted boundary as
 /// [`KDF_PROFILE_ENV`].
 pub const FLUSH_RETRY_ENV: &str = "VIPER_FLUSH_RETRY_MS";
+
+/// Environment variable overriding the token TTL (milliseconds; default
+/// 8h = [`crate::state::DEFAULT_TOKEN_TTL_MS`]). Test-only knob, same
+/// accepted boundary as [`KDF_PROFILE_ENV`].
+pub const TOKEN_TTL_ENV: &str = "VIPER_TOKEN_TTL_MS";
+
+/// Shared core plus the change condvar (§7.4 queueing): queued `get`
+/// waiters sleep on `changed`; EVERY handled request notifies (unlock,
+/// lock, prompt resolution, CRUD — any of them can release a waiter).
+pub struct Shared {
+    core: Mutex<Core>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn new(core: Core) -> Self {
+        Shared {
+            core: Mutex::new(core),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock_core(&self) -> std::sync::MutexGuard<'_, Core> {
+        // A poisoned core cannot serve; match the existing handling
+        // (refuse the request with a protocol error upstream).
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Run the daemon until the process is killed. Returns only on startup
 /// failure.
@@ -58,7 +86,14 @@ pub fn run_with_paths(
     // The flock is acquired before the socket is bound: a second core
     // instance fails here before it can answer any client (DESIGN.md §6.2).
     let store = VaultStore::open(&data_dir)?;
-    let core = Arc::new(Mutex::new(Core::boot(store, kdf_for_create)));
+    let mut booted = Core::boot(store, kdf_for_create);
+    // Test-only token TTL knob (same accepted boundary as KDF_PROFILE_ENV).
+    if let Ok(ms) = std::env::var(TOKEN_TTL_ENV) {
+        if let Ok(ms) = ms.parse::<u64>() {
+            booted.set_token_ttl_ms(ms);
+        }
+    }
+    let core = Arc::new(Shared::new(booted));
 
     // Iron rule 2 (spec story 29): after a failed write-through the core
     // keeps serving from memory; this loop retries the flush until the disk
@@ -71,13 +106,7 @@ pub fn run_with_paths(
     let retry_core = Arc::clone(&core);
     std::thread::spawn(move || loop {
         std::thread::sleep(retry_interval);
-        match retry_core.lock() {
-            Ok(mut core) => {
-                core.flush_if_dirty();
-            }
-            // A poisoned core cannot serve anyway; stop retrying.
-            Err(_) => return,
-        }
+        retry_core.lock_core().flush_if_dirty();
     });
 
     let socket_path = runtime_dir.join("core.sock");
@@ -106,27 +135,89 @@ pub fn run_with_paths(
     Ok(())
 }
 
-fn handle_connection(mut stream: UnixStream, core: Arc<Mutex<Core>>) -> viper_vault::Result<()> {
+fn handle_connection(mut stream: UnixStream, core: Arc<Shared>) -> viper_vault::Result<()> {
     let (mut session, intro) = channel::server_handshake(&mut stream)?;
     peers::verify_peer(&stream, intro.pid).map_err(Error::Protocol)?;
     // Pairing registration (DESIGN.md §3): first connect enters the
     // fingerprint (+ user-given name) into clients.json as pending.
-    core.lock()
-        .map_err(|_| Error::Protocol("core state poisoned".to_string()))?
+    core.lock_core()
         .register_client(&intro.fingerprint, &intro.name);
     loop {
         let packet: viper_vault::wire::Packet = channel::read_json_frame(&mut stream)?;
         let plaintext = session.open(&packet)?;
         let request: Request = serde_json::from_slice(&plaintext)
             .map_err(|e| Error::Protocol(format!("bad request JSON: {e}")))?;
-        let response = core
-            .lock()
-            .map_err(|_| Error::Protocol("core state poisoned".to_string()))?
-            .handle(&request, &intro.fingerprint);
+        let response = match &request {
+            // §7.4 queueing: secret fetches arriving while locked (or
+            // awaiting a 🔔 decision) QUEUE — this connection's thread
+            // sleeps on the change condvar until the fetch resolves or
+            // the client's --wait deadline expires. Every other request
+            // notifies the waiters.
+            Request::Get {
+                reference,
+                wait_seconds,
+            } => get_blocking(&core, reference, *wait_seconds, &intro.fingerprint),
+            _ => {
+                let response = core.lock_core().handle(&request, &intro.fingerprint);
+                core.changed.notify_all();
+                response
+            }
+        };
         let plaintext =
             serde_json::to_vec(&response).map_err(|e| Error::Serialize(e.to_string()))?;
         let packet = session.seal(&plaintext)?;
         channel::write_json_frame(&mut stream, &packet)?;
+    }
+}
+
+/// One fetch with §7.4 queueing semantics: poll the non-blocking policy
+/// attempt; while queued, sleep on the change condvar (woken by any
+/// state change — unlock, lock, prompt resolution). `wait_seconds`
+/// (cli `--wait N`) bounds the total wait; expiry is a clear, audited
+/// `wait-timeout` error (spec story 10).
+fn get_blocking(
+    core: &Shared,
+    reference: &str,
+    wait_seconds: Option<u64>,
+    client: &str,
+) -> Response {
+    let deadline = wait_seconds
+        .map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
+    let mut guard = core.lock_core();
+    loop {
+        match guard.handle_get(reference, client) {
+            GetAttempt::Done(response) => {
+                // A terminal get may have raised a 🔔 prompt (queued
+                // behind it) — wake pollers either way.
+                core.changed.notify_all();
+                return response;
+            }
+            GetAttempt::Queued(_) => {
+                let now = std::time::Instant::now();
+                match deadline {
+                    _ if deadline.is_some_and(|d| now >= d) => {
+                        return guard.get_wait_timeout(client, reference, wait_seconds.unwrap_or(0));
+                    }
+                    Some(d) => {
+                        let (g, timeout) = core
+                            .changed
+                            .wait_timeout(guard, d - now)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                        if timeout.timed_out() {
+                            return guard.get_wait_timeout(
+                                client,
+                                reference,
+                                wait_seconds.unwrap_or(0),
+                            );
+                        }
+                    }
+                    None => {
+                        guard = core.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+        }
     }
 }
 

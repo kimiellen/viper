@@ -11,7 +11,7 @@ use viper_vault::model::{
 };
 use viper_vault::wire::{
     AccountCredentials, EntryRef, ErrorCode, ListBookmark, ListRecord, LinkedInfoInput,
-    RecordInput, RecordTemplate, Request, Response, TagInput, VaultState,
+    PromptInfo, RecordInput, RecordTemplate, Request, Response, TagInput, VaultState,
 };
 use zeroize::Zeroizing;
 
@@ -19,12 +19,46 @@ use crate::audit::AuditLog;
 use crate::clients::{self, Capability, ClientRegistry};
 use crate::git;
 
+/// Default token TTL: 8h (DESIGN.md §8, spec story 23).
+pub const DEFAULT_TOKEN_TTL_MS: u64 = 8 * 3600 * 1000;
+
+/// One non-blocking `get` attempt (DESIGN.md §7.4 queueing): either a
+/// terminal wire response, or "queued" — the fetch waits for unlock or a
+/// 🔔 decision. The daemon turns [`GetAttempt::Queued`] into a
+/// connection-holding wait (bounded by `get --wait N`); single-attempt
+/// callers (tests, embedded dispatch) get an immediate
+/// `locked`/`approval-pending` error instead.
+pub enum GetAttempt {
+    Done(Response),
+    Queued(QueueReason),
+}
+
+/// Why a fetch is queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueReason {
+    /// Vault locked; the fetch resumes on unlock (§7.4).
+    Locked,
+    /// 🔔 record: a prompt awaits the user's decision in the extension.
+    Prompt,
+}
+
+/// A 🔔 prompt raised by a `get-exposed` fetch (spec story 22). Coalesced
+/// per (client, 条目引用): concurrent fetches of the same record by the
+/// same client share one prompt — each authorization still issues exactly
+/// one TTL-bound token.
+struct PendingPrompt {
+    info: PromptInfo,
+    /// None while awaiting the user; Some(allow) once resolved. The
+    /// waiting fetch consumes the decision (removing the entry).
+    decision: Option<bool>,
+}
+
 /// Vault lifecycle states (DESIGN.md §6.3 iron rule 1, §7).
 enum Runtime {
     /// No vault yet; awaiting creation (first run).
     NoVault,
     /// Vault exists; key material zeroed. Plaintext metadata stays
-    /// readable, secret fetches are rejected (queueing is a later ticket).
+    /// readable; secret fetches QUEUE until unlock (§7.4).
     Locked(Vault),
     /// Unlocked; the key lives in memory only.
     Unlocked(Unlocked),
@@ -115,6 +149,17 @@ pub struct Core {
     /// Git binary for the manual sync buttons (ADR-0002): `VIPER_GIT_BIN`
     /// if set, else `git` from PATH. Read once at boot.
     git_bin: std::ffi::OsString,
+    /// Issued tokens (spec story 23): (client fingerprint, 条目引用) →
+    /// expiry (epoch ms). In-memory ONLY (never persisted, never synced —
+    /// stricter than the letter of DESIGN.md §8's "local files": memory is
+    /// maximally local), wiped on lock and on boot.
+    tokens: std::collections::HashMap<(String, String), u64>,
+    /// 🔔 prompts awaiting (or holding) a user decision; wiped on lock.
+    prompts: Vec<PendingPrompt>,
+    /// Token TTL in milliseconds ([`DEFAULT_TOKEN_TTL_MS`] = 8h). The
+    /// daemon overrides it from `VIPER_TOKEN_TTL_MS` (test-only knob, same
+    /// accepted boundary as `VIPER_KDF_PROFILE`).
+    token_ttl_ms: u64,
 }
 
 impl Core {
@@ -170,7 +215,16 @@ impl Core {
             audit,
             dirty: false,
             git_bin: git::configured_git_bin(),
+            tokens: std::collections::HashMap::new(),
+            prompts: Vec::new(),
+            token_ttl_ms: DEFAULT_TOKEN_TTL_MS,
         }
+    }
+
+    /// Override the token TTL (test-only knob behind
+    /// `VIPER_TOKEN_TTL_MS`; production keeps the 8h default).
+    pub fn set_token_ttl_ms(&mut self, ms: u64) {
+        self.token_ttl_ms = ms;
     }
 
     /// Iron rule 2 (DESIGN.md §6.3, spec story 29): retry the write-through
@@ -255,7 +309,7 @@ impl Core {
         }
         // Pairing gate: pending (or unknown) clients get NOTHING.
         let Some(capability) = self.clients.capability_of(client) else {
-            if let Request::Get { reference } = request {
+            if let Request::Get { reference, .. } = request {
                 self.audit(client, reference, ErrorCode::Pending.as_str());
             }
             return error(
@@ -289,16 +343,29 @@ impl Core {
                 record_name,
                 content,
             } => self.put_secret(bookmark_title, record_name, content),
-            Request::Get { reference } => {
-                let response = self.get(reference);
-                let result = match &response {
-                    Response::Secret { .. } => "ok",
-                    Response::Error { code, .. } => code.as_str(),
-                    _ => "internal",
-                };
-                self.audit(client, reference, result);
-                response
+            Request::Get { reference, .. } => {
+                // Single-attempt path (embedded dispatch, unit tests):
+                // the policy engine never blocks; a queued fetch is
+                // reported with its queue reason. The daemon intercepts
+                // `get` BEFORE this dispatch and holds the connection
+                // instead (§7.4 queueing via `handle_get`).
+                match self.get_attempt(reference, client, capability) {
+                    GetAttempt::Done(response) => response,
+                    GetAttempt::Queued(QueueReason::Locked) => error(
+                        ErrorCode::Locked,
+                        format!(
+                            "vault is locked; the fetch of {reference} queues until unlock \
+                             (`viper-cli get` blocks; `--wait N` bounds the wait)"
+                        ),
+                    ),
+                    GetAttempt::Queued(QueueReason::Prompt) => error(
+                        ErrorCode::ApprovalPending,
+                        format!("fetch of {reference} awaits a 🔔 decision in the extension"),
+                    ),
+                }
             }
+            Request::PendingPrompts => self.pending_prompts(),
+            Request::ResolvePrompt { id, allow } => self.resolve_prompt(id, *allow),
             Request::List => self.list(),
             Request::CreateBookmark {
                 title,
@@ -908,6 +975,9 @@ impl Core {
             }
             _ => return error(ErrorCode::VaultExists, "vault already exists"),
         }
+        // A fresh vault starts with no grants.
+        self.tokens.clear();
+        self.prompts.clear();
         let password = Zeroizing::new(master_password.as_bytes().to_vec());
         let (vault, key) = match Vault::create(&password, self.kdf_for_create.clone()) {
             Ok(v) => v,
@@ -965,6 +1035,11 @@ impl Core {
     }
 
     fn lock(&mut self) -> Response {
+        // Tokens and 🔔 prompts are wiped on lock (spec story 23;
+        // DESIGN.md §8): queued fetches re-evaluate after unlock — 🔔
+        // records raise FRESH prompts, nothing is auto-granted.
+        self.tokens.clear();
+        self.prompts.clear();
         match std::mem::replace(&mut self.runtime, Runtime::NoVault) {
             Runtime::Unlocked(unlocked) => {
                 // Dropping `unlocked` zeroes the key (then munlocks).
@@ -1054,72 +1129,319 @@ impl Core {
         Response::PutSecret { reference }
     }
 
-    fn get(&self, reference: &str) -> Response {
+    /// The daemon's blocking-`get` entry point (§7.4 queueing): one
+    /// non-blocking policy attempt with the full gate pipeline
+    /// (iron-rule-2 retry → fail-closed pairing state → pairing gate).
+    /// The daemon loops on [`GetAttempt::Queued`] until the state changes
+    /// or the client's `--wait` deadline expires.
+    pub fn handle_get(&mut self, reference: &str, client: &str) -> GetAttempt {
+        self.flush_if_dirty();
+        if let Some(e) = &self.clients_error {
+            return GetAttempt::Done(error(
+                ErrorCode::Corrupt,
+                format!("clients.json failed to parse ({e}); fix it manually and restart the core"),
+            ));
+        }
+        let Some(capability) = self.clients.capability_of(client) else {
+            self.audit(client, reference, ErrorCode::Pending.as_str());
+            return GetAttempt::Done(error(
+                ErrorCode::Pending,
+                format!(
+                    "client {client} is pending pairing approval; \
+                     run `viper-cli pairing approve {client}`"
+                ),
+            ));
+        };
+        self.get_attempt(reference, client, capability)
+    }
+
+    /// The terminal response for a `get --wait N` whose deadline expired
+    /// while queued (spec story 10): a clear error, audited.
+    pub fn get_wait_timeout(&mut self, client: &str, reference: &str, wait_seconds: u64) -> Response {
+        self.audit(client, reference, ErrorCode::WaitTimeout.as_str());
+        error(
+            ErrorCode::WaitTimeout,
+            format!(
+                "timed out after {wait_seconds}s waiting for {reference} \
+                 (vault locked or 🔔 prompt unanswered)"
+            ),
+        )
+    }
+
+    /// One policy attempt at fetching `reference` for `client` (the
+    /// client's pairing capability is supplied by the caller). Never
+    /// blocks; every terminal outcome is audited (spec story 25), prompt
+    /// raises and token issuance included.
+    ///
+    /// 三态放行 (spec story 22), applied to `get-exposed` clients:
+    /// - ⛔ deny (the default) → refused (`denied`);
+    /// - 🔔 ask → a prompt is raised for the extension (coalesced per
+    ///   client+条目引用) and the fetch queues; an approved prompt issues
+    ///   a token, a denied one refuses the waiting fetch;
+    /// - ✅ allow → whitelisted client fingerprints get a token
+    ///   automatically;
+    /// - a live token (fingerprint + 条目引用 + TTL) serves without
+    ///   re-checking the policy (spec story 23);
+    /// - `note` records carry no socketExposure and are never exposed to
+    ///   get-exposed clients (management reads stay with `full`).
+    ///
+    /// `full` clients (the extension) bypass the 三态 policy entirely —
+    /// they ARE the management surface.
+    fn get_attempt(&mut self, reference: &str, client: &str, capability: Capability) -> GetAttempt {
         let entry = match EntryRef::parse(reference) {
             Ok(e) => e,
-            Err(e) => return error(ErrorCode::InvalidRequest, e.to_string()),
-        };
-        let unlocked = match &self.runtime {
-            Runtime::Unlocked(u) => u,
-            Runtime::Locked(_) => {
-                // §7.4 queueing arrives with a later ticket; for now a
-                // locked vault rejects clearly.
-                return error(
-                    ErrorCode::Locked,
-                    format!("vault is locked; cannot fetch {reference}"),
-                );
-            }
-            Runtime::NoVault => {
-                return error(ErrorCode::NoVault, "no vault exists; create one first")
-            }
-            Runtime::Corrupt(m) => {
-                return error(
-                    ErrorCode::Corrupt,
-                    format!("vault is in the read-only error state: {m}"),
-                )
+            Err(e) => {
+                self.audit(client, reference, ErrorCode::InvalidRequest.as_str());
+                return GetAttempt::Done(error(ErrorCode::InvalidRequest, e.to_string()));
             }
         };
-        let Some(bookmark) = unlocked
-            .vault
-            .bookmarks
-            .iter()
-            .find(|b| b.id == entry.bookmark_id)
-        else {
-            return error(
-                ErrorCode::NotFound,
-                format!("no bookmark with id {:?}", entry.bookmark_id),
-            );
+        // Phase 1 (immutable borrow): state gate + record lookup + decrypt.
+        // Locked fetches QUEUE (§7.4) — the only non-terminal vault state.
+        enum Fetch {
+            Note(String),
+            Exposed { content: String, exposure: SocketExposure },
+        }
+        enum Phase1 {
+            Fetched(Fetch),
+            Fail(ErrorCode, String),
+        }
+        let phase1 = {
+            let unlocked = match &self.runtime {
+                Runtime::Unlocked(u) => u,
+                Runtime::Locked(_) => return GetAttempt::Queued(QueueReason::Locked),
+                Runtime::NoVault => {
+                    self.audit(client, reference, ErrorCode::NoVault.as_str());
+                    return GetAttempt::Done(error(
+                        ErrorCode::NoVault,
+                        "no vault exists; create one first",
+                    ));
+                }
+                Runtime::Corrupt(m) => {
+                    let m = m.clone();
+                    self.audit(client, reference, ErrorCode::Corrupt.as_str());
+                    return GetAttempt::Done(error(
+                        ErrorCode::Corrupt,
+                        format!("vault is in the read-only error state: {m}"),
+                    ));
+                }
+            };
+            let Some(bookmark) = unlocked
+                .vault
+                .bookmarks
+                .iter()
+                .find(|b| b.id == entry.bookmark_id)
+            else {
+                // Borrow of `unlocked` ends here: auditing is fine.
+                self.audit(client, reference, ErrorCode::NotFound.as_str());
+                return GetAttempt::Done(error(
+                    ErrorCode::NotFound,
+                    format!("no bookmark with id {:?}", entry.bookmark_id),
+                ));
+            };
+            let Some(record) = bookmark
+                .records
+                .iter()
+                .find(|r| r.name() == entry.record_name)
+            else {
+                self.audit(client, reference, ErrorCode::NotFound.as_str());
+                return GetAttempt::Done(error(
+                    ErrorCode::NotFound,
+                    format!(
+                        "no record {:?} in bookmark {:?}",
+                        entry.record_name, entry.bookmark_id
+                    ),
+                ));
+            };
+            let decrypt = |envelope| match decrypt_field(&unlocked.key, envelope) {
+                Ok(plain) => Ok(String::from_utf8_lossy(&plain).into_owned()),
+                Err(e) => Err(e),
+            };
+            match record {
+                VaultRecord::Note { content, .. } => Phase1::Fetched(Fetch::Note(content.clone())),
+                VaultRecord::Secret {
+                    content,
+                    socket_exposure,
+                    ..
+                } => match decrypt(content) {
+                    Ok(content) => Phase1::Fetched(Fetch::Exposed {
+                        content,
+                        exposure: socket_exposure.clone(),
+                    }),
+                    Err(e) => Phase1::Fail(ErrorCode::Internal, e.to_string()),
+                },
+                VaultRecord::SshKey {
+                    private_key,
+                    socket_exposure,
+                    ..
+                } => match decrypt(private_key) {
+                    Ok(content) => Phase1::Fetched(Fetch::Exposed {
+                        content,
+                        exposure: socket_exposure.clone(),
+                    }),
+                    Err(e) => Phase1::Fail(ErrorCode::Internal, e.to_string()),
+                },
+            }
         };
-        let Some(record) = bookmark
-            .records
-            .iter()
-            .find(|r| r.name() == entry.record_name)
-        else {
-            return error(
-                ErrorCode::NotFound,
-                format!(
-                    "no record {:?} in bookmark {:?}",
-                    entry.record_name, entry.bookmark_id
-                ),
-            );
+        let fetch = match phase1 {
+            Phase1::Fetched(fetch) => fetch,
+            Phase1::Fail(code, message) => {
+                self.audit(client, reference, code.as_str());
+                return GetAttempt::Done(error(code, message));
+            }
         };
-        let content = match record {
-            VaultRecord::Note { content, .. } => content.clone(),
-            VaultRecord::Secret { content, .. } => match decrypt_field(&unlocked.key, content) {
-                Ok(plain) => String::from_utf8_lossy(&plain).into_owned(),
-                Err(e) => return error(ErrorCode::Internal, e.to_string()),
-            },
-            VaultRecord::SshKey { private_key, .. } => {
-                match decrypt_field(&unlocked.key, private_key) {
-                    Ok(plain) => String::from_utf8_lossy(&plain).into_owned(),
-                    Err(e) => return error(ErrorCode::Internal, e.to_string()),
+        let reference = entry.to_string();
+        let serve = |content: String| {
+            GetAttempt::Done(Response::Secret {
+                reference: reference.clone(),
+                content,
+            })
+        };
+        // Phase 2 (mutable self): the policy engine.
+        if capability == Capability::Full {
+            self.audit(client, &reference, "ok");
+            let content = match fetch {
+                Fetch::Note(content) | Fetch::Exposed { content, .. } => content,
+            };
+            return serve(content);
+        }
+        let (content, exposure) = match fetch {
+            Fetch::Exposed { content, exposure } => (content, exposure),
+            Fetch::Note(_) => {
+                self.audit(client, &reference, "denied");
+                return GetAttempt::Done(error(
+                    ErrorCode::Denied,
+                    format!(
+                        "record {reference} is a note: notes carry no socketExposure and are \
+                         readable by management (full) clients only"
+                    ),
+                ));
+            }
+        };
+        // A live token short-circuits the policy (spec story 23); an
+        // expired one is dropped and the policy re-applies.
+        let token_key = (client.to_string(), reference.clone());
+        if let Some(&expires_at) = self.tokens.get(&token_key) {
+            if expires_at > now_ms() {
+                self.audit(client, &reference, "ok-token");
+                return serve(content);
+            }
+            self.tokens.remove(&token_key);
+        }
+        match exposure.mode {
+            ExposureMode::Deny => {
+                self.audit(client, &reference, "denied");
+                GetAttempt::Done(error(
+                    ErrorCode::Denied,
+                    format!(
+                        "record {reference} is ⛔ (socketExposure deny): unreachable via cli; \
+                         change its exposure in the extension to allow this fetch"
+                    ),
+                ))
+            }
+            ExposureMode::Allow if exposure.clients.iter().any(|c| c == client) => {
+                self.issue_token(client, &reference);
+                self.audit(client, &reference, "ok");
+                serve(content)
+            }
+            ExposureMode::Allow => {
+                self.audit(client, &reference, "denied");
+                GetAttempt::Done(error(
+                    ErrorCode::Denied,
+                    format!(
+                        "record {reference} is ✅-restricted and client {client} is not in its \
+                         whitelist"
+                    ),
+                ))
+            }
+            ExposureMode::Ask => {
+                match self
+                    .prompts
+                    .iter()
+                    .position(|p| p.info.client == client && p.info.reference == reference)
+                {
+                    None => {
+                        // Raise the 🔔 prompt for the extension (audited);
+                        // the fetch queues until the user decides.
+                        self.prompts.push(PendingPrompt {
+                            info: PromptInfo {
+                                id: viper_vault::model::new_uuid(),
+                                client: client.to_string(),
+                                reference: reference.clone(),
+                                asked_at: now_ms(),
+                            },
+                            decision: None,
+                        });
+                        self.audit(client, &reference, "prompt-asked");
+                        GetAttempt::Queued(QueueReason::Prompt)
+                    }
+                    Some(pos) => match self.prompts[pos].decision {
+                        None => GetAttempt::Queued(QueueReason::Prompt),
+                        Some(decision) => {
+                            self.prompts.remove(pos);
+                            if decision {
+                                // The token was already issued at resolve
+                                // time; serve under it.
+                                self.audit(client, &reference, "ok");
+                                serve(content)
+                            } else {
+                                self.audit(client, &reference, "denied");
+                                GetAttempt::Done(error(
+                                    ErrorCode::Denied,
+                                    format!("the user denied the 🔔 prompt for {reference}"),
+                                ))
+                            }
+                        }
+                    },
                 }
             }
-        };
-        Response::Secret {
-            reference: entry.to_string(),
-            content,
         }
+    }
+
+    /// Issue a token bound to (client fingerprint, 条目引用) with the
+    /// configured TTL (default 8h); audited (spec stories 22–23).
+    fn issue_token(&mut self, client: &str, reference: &str) {
+        let expires_at = now_ms().saturating_add(self.token_ttl_ms);
+        self.tokens
+            .insert((client.to_string(), reference.to_string()), expires_at);
+        self.audit(client, reference, "token-issued");
+    }
+
+    /// The 🔔 prompts awaiting a user decision (`full` capability only —
+    /// the extension is the prompting surface). Undecided prompts only.
+    fn pending_prompts(&self) -> Response {
+        Response::Prompts {
+            prompts: self
+                .prompts
+                .iter()
+                .filter(|p| p.decision.is_none())
+                .map(|p| p.info.clone())
+                .collect(),
+        }
+    }
+
+    /// The user's per-request decision on a 🔔 prompt (spec story 22).
+    /// Approval issues the token immediately (bound to the REQUESTING
+    /// client + 条目引用 + TTL), so the queued fetch — and repeats within
+    /// the TTL — proceed without re-prompting; the decision itself is
+    /// audited. The waiting fetch consumes the decision (the prompt entry
+    /// is removed then, or on lock).
+    fn resolve_prompt(&mut self, id: &str, allow: bool) -> Response {
+        let Some(pos) = self.prompts.iter().position(|p| p.info.id == id) else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no pending prompt with id {id:?}"),
+            );
+        };
+        self.prompts[pos].decision = Some(allow);
+        let client = self.prompts[pos].info.client.clone();
+        let reference = self.prompts[pos].info.reference.clone();
+        if allow {
+            self.audit(&client, &reference, "prompt-approved");
+            self.issue_token(&client, &reference);
+        } else {
+            self.audit(&client, &reference, "prompt-denied");
+        }
+        Response::Ok
     }
 
     /// Autofill fetch (spec story 17; ticket 08): decrypt a bookmark's
@@ -1474,6 +1796,7 @@ mod tests {
         core.handle(
             &Request::Get {
                 reference: reference.into(),
+                wait_seconds: None,
             },
             fp,
         )
@@ -1568,6 +1891,7 @@ mod tests {
             Request::List,
             Request::Get {
                 reference: "x/y".into(),
+                wait_seconds: None,
             },
         ] {
             assert!(
@@ -1607,7 +1931,28 @@ mod tests {
             Response::Ok
         );
 
-        // get by 条目引用 works…
+        // The record is ⛔ by default (socketExposure deny): even an
+        // approved get-exposed client is refused (spec story 22, ticket 07).
+        assert!(matches!(
+            get(&mut core, cli, &reference),
+            Response::Error {
+                code: ErrorCode::Denied,
+                ..
+            }
+        ));
+        // ✅ the client onto the record's whitelist: get by 条目引用 works…
+        let (bookmark_id, _) = reference.split_once('/').unwrap();
+        assert_eq!(
+            core.handle(
+                &Request::SetSocketExposure {
+                    bookmark_id: bookmark_id.into(),
+                    name: "n".into(),
+                    exposure: viper_vault::model::SocketExposure::allow(vec![cli.into()]),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
         assert_eq!(
             get(&mut core, cli, &reference),
             Response::Secret {
@@ -1716,6 +2061,20 @@ mod tests {
                 fingerprint: cli.into(),
             },
             &fp,
+        );
+        // Whitelist the cli client on the record (default is ⛔) so the
+        // pre-revoke fetch exercises a real grant.
+        let (bookmark_id, _) = reference.split_once('/').unwrap();
+        assert_eq!(
+            core.handle(
+                &Request::SetSocketExposure {
+                    bookmark_id: bookmark_id.into(),
+                    name: "n".into(),
+                    exposure: viper_vault::model::SocketExposure::allow(vec![cli.into()]),
+                },
+                &fp
+            ),
+            Response::Ok
         );
         assert!(matches!(get(&mut core, cli, &reference), Response::Secret { .. }));
 
@@ -3326,5 +3685,436 @@ mod tests {
                 }
             ));
         }
+    }
+
+    // ── 三态放行 + 令牌 + prompts (spec stories 22–23; ticket 07) ───────
+
+    use viper_vault::model::SocketExposure as Exposure;
+
+    /// A core with an unlocked vault, a full (shim) client and an
+    /// approved get-exposed cli client; returns (core, dir, full fp, cli
+    /// fp, 条目引用 of one secret record).
+    fn core_with_cli_and_secret() -> (Core, tempfile::TempDir, String, String, String) {
+        let (mut core, dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::PutSecret { reference } = put(&mut core, &fp, "b", "n", "value") else {
+            panic!("put failed")
+        };
+        let cli = "cli-fp".to_string();
+        core.register_client(&cli, "some cli");
+        assert_eq!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: cli.clone()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        (core, dir, fp, cli, reference)
+    }
+
+    /// Point the cli client's record at the given exposure (full client).
+    fn set_exposure(core: &mut Core, fp: &str, reference: &str, exposure: Exposure) {
+        let (bookmark_id, name) = reference.split_once('/').unwrap();
+        assert_eq!(
+            core.handle(
+                &Request::SetSocketExposure {
+                    bookmark_id: bookmark_id.into(),
+                    name: name.into(),
+                    exposure,
+                },
+                fp
+            ),
+            Response::Ok
+        );
+    }
+
+    fn audit_results(core: &Core) -> Vec<String> {
+        core.audit.entries().iter().map(|e| e.result.clone()).collect()
+    }
+
+    fn pending_prompts(core: &mut Core, fp: &str) -> Vec<viper_vault::wire::PromptInfo> {
+        let Response::Prompts { prompts } = core.handle(&Request::PendingPrompts, fp) else {
+            panic!("pending-prompts failed")
+        };
+        prompts
+    }
+
+    #[test]
+    fn deny_state_refuses_get_exposed_and_is_audited() {
+        let (mut core, _dir, fp, cli, reference) = core_with_cli_and_secret();
+        // Default ⛔: refused with a clear code; the full client is the
+        // management surface and is NOT subject to the policy.
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Error {
+                code: ErrorCode::Denied,
+                ..
+            }
+        ));
+        assert_eq!(
+            get(&mut core, &fp, &reference),
+            Response::Secret {
+                reference: reference.clone(),
+                content: "value".into()
+            }
+        );
+        assert_eq!(audit_results(&core), ["denied", "ok"]);
+
+        // ✅ with a DIFFERENT whitelist: still refused.
+        set_exposure(&mut core, &fp, &reference, Exposure::allow(vec!["someone-else".into()]));
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Error {
+                code: ErrorCode::Denied,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn allow_state_auto_issues_a_token_reused_until_expiry() {
+        let (mut core, _dir, fp, cli, reference) = core_with_cli_and_secret();
+        set_exposure(&mut core, &fp, &reference, Exposure::allow(vec![cli.clone()]));
+        // First fetch: policy grant + token issuance (both audited).
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Secret { content, .. } if content == "value"
+        ));
+        assert_eq!(audit_results(&core), ["token-issued", "ok"]);
+        // Second fetch within the TTL: served under the token, no
+        // re-issuance.
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Secret { .. }
+        ));
+        assert_eq!(audit_results(&core), ["token-issued", "ok", "ok-token"]);
+
+        // TTL expiry (test knob: 0ms TTL — applies at ISSUANCE): after
+        // wiping the 8h token via lock, the next fetch issues a token
+        // that is already expired, so the fetch after it re-applies the
+        // policy and issues a FRESH token.
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert_eq!(
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        core.set_token_ttl_ms(0);
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Secret { .. }
+        ));
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Secret { .. }
+        ));
+        assert_eq!(
+            audit_results(&core),
+            [
+                "token-issued",
+                "ok",
+                "ok-token",
+                "token-issued",
+                "ok",
+                "token-issued",
+                "ok"
+            ]
+        );
+    }
+
+    #[test]
+    fn ask_state_raises_a_prompt_and_approval_issues_a_token() {
+        let (mut core, _dir, fp, cli, reference) = core_with_cli_and_secret();
+        set_exposure(
+            &mut core,
+            &fp,
+            &reference,
+            Exposure {
+                mode: viper_vault::model::ExposureMode::Ask,
+                clients: vec![],
+            },
+        );
+        // The fetch queues behind a prompt (single-attempt view).
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Error {
+                code: ErrorCode::ApprovalPending,
+                ..
+            }
+        ));
+        // The extension polls pending-prompts and sees who wants what.
+        let prompts = pending_prompts(&mut core, &fp);
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].client, cli);
+        assert_eq!(prompts[0].reference, reference);
+        // A second fetch of the same record coalesces onto the same prompt.
+        get(&mut core, &cli, &reference);
+        assert_eq!(pending_prompts(&mut core, &fp).len(), 1);
+
+        // Approve: token issued (audited), the queued fetch's next attempt
+        // serves — and repeats within the TTL skip the prompt entirely.
+        assert_eq!(
+            core.handle(
+                &Request::ResolvePrompt {
+                    id: prompts[0].id.clone(),
+                    allow: true,
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Secret { content, .. } if content == "value"
+        ));
+        assert!(pending_prompts(&mut core, &fp).is_empty());
+        assert!(matches!(get(&mut core, &cli, &reference), Response::Secret { .. }));
+        assert!(pending_prompts(&mut core, &fp).is_empty());
+        assert_eq!(
+            audit_results(&core),
+            [
+                "prompt-asked",
+                "prompt-approved",
+                "token-issued",
+                "ok-token",
+                "ok-token"
+            ]
+        );
+    }
+
+    #[test]
+    fn ask_state_denial_refuses_the_fetch_and_re_prompts_next_time() {
+        let (mut core, _dir, fp, cli, reference) = core_with_cli_and_secret();
+        set_exposure(
+            &mut core,
+            &fp,
+            &reference,
+            Exposure {
+                mode: viper_vault::model::ExposureMode::Ask,
+                clients: vec![],
+            },
+        );
+        get(&mut core, &cli, &reference); // raises the prompt
+        let prompts = pending_prompts(&mut core, &fp);
+        assert_eq!(
+            core.handle(
+                &Request::ResolvePrompt {
+                    id: prompts[0].id.clone(),
+                    allow: false,
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        // The queued fetch consumes the denial: terminal refusal, audited.
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Error {
+                code: ErrorCode::Denied,
+                ..
+            }
+        ));
+        assert_eq!(pending_prompts(&mut core, &fp).len(), 0);
+        // 逐次批准: no token was issued, so the NEXT fetch prompts again.
+        get(&mut core, &cli, &reference);
+        assert_eq!(pending_prompts(&mut core, &fp).len(), 1);
+        assert_eq!(
+            audit_results(&core),
+            ["prompt-asked", "prompt-denied", "denied", "prompt-asked"]
+        );
+    }
+
+    #[test]
+    fn lock_wipes_tokens_and_prompts() {
+        let (mut core, _dir, fp, cli, reference) = core_with_cli_and_secret();
+        set_exposure(&mut core, &fp, &reference, Exposure::allow(vec![cli.clone()]));
+        get(&mut core, &cli, &reference); // token issued
+        assert_eq!(audit_results(&core), ["token-issued", "ok"]);
+
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        // Unlock: the token is GONE — the ✅ policy re-applies and issues
+        // a fresh token.
+        assert_eq!(
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert!(matches!(get(&mut core, &cli, &reference), Response::Secret { .. }));
+        assert_eq!(
+            audit_results(&core),
+            ["token-issued", "ok", "token-issued", "ok"]
+        );
+
+        // Same for a pending 🔔 prompt: wiped on lock, re-raised after.
+        // (Lock first: the live ✅ token above would otherwise short-
+        // circuit the new Ask policy.)
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert_eq!(
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        set_exposure(
+            &mut core,
+            &fp,
+            &reference,
+            Exposure {
+                mode: viper_vault::model::ExposureMode::Ask,
+                clients: vec![],
+            },
+        );
+        get(&mut core, &cli, &reference); // raises a prompt
+        assert_eq!(pending_prompts(&mut core, &fp).len(), 1);
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert_eq!(pending_prompts(&mut core, &fp).len(), 0);
+        assert_eq!(
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        get(&mut core, &cli, &reference); // fresh prompt
+        assert_eq!(pending_prompts(&mut core, &fp).len(), 1);
+    }
+
+    #[test]
+    fn notes_are_not_exposed_to_get_exposed_clients() {
+        let (mut core, _dir, fp, cli, _reference) = core_with_cli_and_secret();
+        let (bookmark_id, _) = _reference.split_once('/').unwrap();
+        let Response::RecordCreated { reference } = create_record(
+            &mut core,
+            &fp,
+            bookmark_id,
+            RecordInput::Note {
+                name: "readme".into(),
+                content: "plain".into(),
+            },
+        ) else {
+            panic!("create note failed")
+        };
+        // get-exposed may only fetch socketExposure-permitted records
+        // (ADR-0003); notes have no socketExposure.
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Error {
+                code: ErrorCode::Denied,
+                ..
+            }
+        ));
+        // The full client reads it fine.
+        assert_eq!(
+            get(&mut core, &fp, &reference),
+            Response::Secret {
+                reference: reference.clone(),
+                content: "plain".into()
+            }
+        );
+    }
+
+    #[test]
+    fn prompt_ops_are_full_capability_only() {
+        let (mut core, _dir, _fp, cli, _reference) = core_with_cli_and_secret();
+        for request in [
+            Request::PendingPrompts,
+            Request::ResolvePrompt {
+                id: "x".into(),
+                allow: true,
+            },
+        ] {
+            assert!(
+                matches!(
+                    core.handle(&request, &cli),
+                    Response::Error {
+                        code: ErrorCode::Forbidden,
+                        ..
+                    }
+                ),
+                "{request:?} must be forbidden for a get-exposed client"
+            );
+        }
+        // …and resolving an unknown prompt id is a clear not-found.
+        assert!(matches!(
+            core.handle(
+                &Request::ResolvePrompt {
+                    id: "ghost".into(),
+                    allow: true,
+                },
+                &_fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn handle_get_reports_queue_reasons_without_blocking() {
+        let (mut core, _dir, fp, cli, reference) = core_with_cli_and_secret();
+        // Locked: queued, not an error (the daemon would hold the line).
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert!(matches!(
+            core.handle_get(&reference, &cli),
+            GetAttempt::Queued(QueueReason::Locked)
+        ));
+        // Unlocked + 🔔: queued behind a prompt.
+        assert_eq!(
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        set_exposure(
+            &mut core,
+            &fp,
+            &reference,
+            Exposure {
+                mode: viper_vault::model::ExposureMode::Ask,
+                clients: vec![],
+            },
+        );
+        assert!(matches!(
+            core.handle_get(&reference, &cli),
+            GetAttempt::Queued(QueueReason::Prompt)
+        ));
+        // The pairing gate still applies on the daemon path.
+        assert!(matches!(
+            core.handle_get(&reference, "unpaired"),
+            GetAttempt::Done(Response::Error {
+                code: ErrorCode::Pending,
+                ..
+            })
+        ));
+        // The wait-timeout path is a clear, audited terminal error.
+        assert!(matches!(
+            core.get_wait_timeout(&cli, &reference, 3),
+            Response::Error {
+                code: ErrorCode::WaitTimeout,
+                ..
+            }
+        ));
+        assert_eq!(audit_results(&core).last().unwrap(), "wait-timeout");
     }
 }

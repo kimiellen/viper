@@ -183,6 +183,25 @@ fn cli_get_loop_with_pairing_and_capability_matrix() {
     // Out-of-band approval (via the full channel): the cli identity is
     // bound get-exposed.
     rig.approve(&rig.cli_fingerprint());
+
+    // The record is ⛔ by default (spec story 22, ticket 07): approved
+    // yet refused, with an actionable message.
+    let out = rig.cli(&["get", &reference], "");
+    assert!(!out.status.success(), "⛔ get must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("⛔"), "clear denial, got: {stderr}");
+
+    // ✅ whitelist the cli fingerprint on the record (extension path:
+    // here at protocol level through the shim).
+    let (bookmark_id, name) = reference.split_once('/').unwrap();
+    assert_eq!(
+        rig.shim_call(&Request::SetSocketExposure {
+            bookmark_id: bookmark_id.into(),
+            name: name.into(),
+            exposure: viper_vault::model::SocketExposure::allow(vec![rig.cli_fingerprint()]),
+        }),
+        Response::Ok
+    );
     let out = rig.cli(&["get", &reference], "");
     assert!(
         out.status.success(),
@@ -208,19 +227,39 @@ fn cli_get_loop_with_pairing_and_capability_matrix() {
         );
     }
 
-    // The full channel drives the vault lifecycle: lock rejects the get,
-    // unlock restores it.
+    // The full channel drives the vault lifecycle. Locked fetches QUEUE
+    // (§7.4, spec story 9): a `--wait 1` fetch fails with a clear timeout…
     assert_eq!(rig.shim_call(&Request::Lock), Response::Ok);
-    let out = rig.cli(&["get", &reference], "");
-    assert!(!out.status.success(), "locked get must fail");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("locked"));
-    assert_eq!(
-        rig.shim_call(&Request::Unlock {
-            master_password: "pw".into(),
-        }),
-        Response::Ok
+    let started = Instant::now();
+    let out = rig.cli(&["get", "--wait", "1", &reference], "");
+    assert!(!out.status.success(), "--wait must fail while locked");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("timed out after 1s"),
+        "clear wait-timeout error, got: {stderr}"
     );
-    let out = rig.cli(&["get", &reference], "");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // …while an unbounded fetch blocks until unlock and then succeeds —
+    // the dsh-startup-script demo (ticket 07): get in the background,
+    // unlock later, the script proceeds with the key.
+    let out = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| rig.cli(&["get", &reference], ""));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            rig.shim_call(&Request::Unlock {
+                master_password: "pw".into(),
+            }),
+            Response::Ok
+        );
+        handle.join().unwrap()
+    });
+    assert!(
+        out.status.success(),
+        "queued get must resume after unlock: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "s3cr3t-value\n");
 
     // Revocation is immediate (spec story 24).

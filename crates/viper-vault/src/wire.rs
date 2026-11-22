@@ -75,7 +75,17 @@ pub enum Request {
         content: String,
     },
     /// Fetch a record by 条目引用 (`<bookmark-id>/<record-name>`).
-    Get { reference: String },
+    ///
+    /// Locked-state queueing (DESIGN.md §7.4, spec stories 9–10): while
+    /// the vault is locked — or a 🔔 prompt awaits the user's decision —
+    /// the request QUEUES on the core instead of erroring.
+    /// `wait_seconds` bounds that wait (`viper-cli get --wait N`); absent
+    /// = wait indefinitely. On expiry the core answers `wait-timeout`.
+    Get {
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_seconds: Option<u64>,
+    },
     /// Enumerate the vault's plaintext metadata (bookmark ids, titles,
     /// record names). `full` capability only — the capability matrix
     /// (ADR-0003) exists precisely to keep `get-exposed` clients from
@@ -176,6 +186,19 @@ pub enum Request {
     GitPull,
     /// `git push` pass-through (same semantics as [`Request::GitPull`]).
     GitPush,
+    /// 🔔 prompt channel (spec story 22; ticket 07): list the exposure
+    /// prompts currently awaiting the user's decision. `full` capability
+    /// only (the extension is the prompting surface). The extension POLLS
+    /// this op over the shim connection — a documented choice over
+    /// core-pushed frames: the shim is a verbatim pipe and the protocol is
+    /// strictly request/response, so polling needs no channel changes and
+    /// survives the extension being closed (prompts stay pending in core).
+    PendingPrompts,
+    /// 🔔 prompt channel: the user's per-request decision. `allow` issues
+    /// a token (client fingerprint + 条目引用 + TTL, DESIGN.md §8) so the
+    /// queued fetch — and any repeat within the TTL — proceeds without
+    /// re-prompting. `full` capability only.
+    ResolvePrompt { id: String, allow: bool },
     /// Git state driving the settings UI grey logic (spec story 33):
     /// repo initialized? remote configured?
     GitStatus,
@@ -318,6 +341,9 @@ pub enum Response {
         username: String,
         updated: bool,
     },
+    /// `pending-prompts` response: the 🔔 prompts awaiting a user
+    /// decision (undecided only).
+    Prompts { prompts: Vec<PromptInfo> },
     /// The request was rejected or failed.
     Error { code: ErrorCode, message: String },
 }
@@ -379,6 +405,20 @@ pub struct ListRecord {
     pub comment: Option<String>,
 }
 
+/// One pending 🔔 exposure prompt (spec story 22): a `get-exposed`
+/// client's fetch is queued until the user approves or denies it in the
+/// extension. `id` is the handle for [`Request::ResolvePrompt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptInfo {
+    pub id: String,
+    /// Requesting client's fingerprint (pairing handle).
+    pub client: String,
+    /// The 条目引用 being fetched.
+    pub reference: String,
+    /// Epoch milliseconds when the prompt was raised.
+    pub asked_at: u64,
+}
+
 /// The record template tag, mirrored from the model's `template` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -408,7 +448,9 @@ pub enum VaultState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorCode {
-    /// Vault is locked; secret fetches are rejected (queueing is ticket 07).
+    /// Vault is locked. Writes are rejected with this code; secret
+    /// fetches QUEUE at the daemon instead (§7.4) — this code surfaces
+    /// only on non-blocking/single-attempt paths.
     Locked,
     /// No vault exists yet.
     NoVault,
@@ -440,6 +482,17 @@ pub enum ErrorCode {
     /// request (capability matrix, ADR-0003: e.g. a `get-exposed` client
     /// attempting `list` or a management operation).
     Forbidden,
+    /// The record's socketExposure policy refuses this client (⛔ deny,
+    /// ✅ whitelist miss, 🔔 prompt denied, or a `note` — notes carry no
+    /// socketExposure and are management-only reads). Audited (story 25).
+    Denied,
+    /// `get --wait N` expired while the fetch was still queued (vault
+    /// locked or 🔔 prompt undecided). Audited (spec story 10).
+    WaitTimeout,
+    /// Non-blocking view of a queued 🔔 fetch: a prompt is pending the
+    /// user's decision. Only surfaced by single-attempt paths; the daemon
+    /// holds the connection instead (§7.4 queueing).
+    ApprovalPending,
 }
 
 impl ErrorCode {
@@ -460,6 +513,9 @@ impl ErrorCode {
             ErrorCode::Internal => "internal",
             ErrorCode::Pending => "pending",
             ErrorCode::Forbidden => "forbidden",
+            ErrorCode::Denied => "denied",
+            ErrorCode::WaitTimeout => "wait-timeout",
+            ErrorCode::ApprovalPending => "approval-pending",
         }
     }
 }
@@ -533,9 +589,32 @@ mod tests {
     fn request_tags_are_kebab_case() {
         let json = serde_json::to_value(Request::Get {
             reference: "id/name".into(),
+            wait_seconds: None,
         })
         .unwrap();
         assert_eq!(json["op"], "get");
+        // No --wait: the field is absent on the wire (additive change,
+        // older peers deserialize fine).
+        assert!(json.get("wait_seconds").is_none());
+        let json = serde_json::to_value(Request::Get {
+            reference: "id/name".into(),
+            wait_seconds: Some(30),
+        })
+        .unwrap();
+        assert_eq!(json["wait_seconds"], 30);
+        // …and an old peer's `get` (no wait_seconds) still parses.
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "op": "get",
+            "reference": "id/name"
+        }))
+        .unwrap();
+        assert_eq!(
+            request,
+            Request::Get {
+                reference: "id/name".into(),
+                wait_seconds: None
+            }
+        );
         let json = serde_json::to_value(Request::PutSecret {
             bookmark_title: "t".into(),
             record_name: "n".into(),
@@ -614,6 +693,47 @@ mod tests {
         assert!(json.get("socket_exposure").is_none());
         assert!(json.get("public_key").is_none());
         assert!(json.get("comment").is_none());
+    }
+
+    #[test]
+    fn prompt_ops_are_kebab_case() {
+        let json = serde_json::to_value(Request::PendingPrompts).unwrap();
+        assert_eq!(json["op"], "pending-prompts");
+        let json = serde_json::to_value(Request::ResolvePrompt {
+            id: "p1".into(),
+            allow: true,
+        })
+        .unwrap();
+        assert_eq!(json["op"], "resolve-prompt");
+        assert_eq!(json["allow"], true);
+        let json = serde_json::to_value(Response::Prompts {
+            prompts: vec![PromptInfo {
+                id: "p1".into(),
+                client: "fp-alice".into(),
+                reference: "id/api-key".into(),
+                asked_at: 1_700_000_000_000,
+            }],
+        })
+        .unwrap();
+        assert_eq!(json["result"], "prompts");
+        assert_eq!(json["prompts"][0]["client"], "fp-alice");
+        assert_eq!(json["prompts"][0]["reference"], "id/api-key");
+    }
+
+    #[test]
+    fn new_error_codes_have_stable_tokens() {
+        assert_eq!(ErrorCode::Denied.as_str(), "denied");
+        assert_eq!(ErrorCode::WaitTimeout.as_str(), "wait-timeout");
+        assert_eq!(ErrorCode::ApprovalPending.as_str(), "approval-pending");
+        // …and survive the wire.
+        for code in [ErrorCode::Denied, ErrorCode::WaitTimeout, ErrorCode::ApprovalPending] {
+            let json = serde_json::to_value(Response::Error {
+                code,
+                message: "m".into(),
+            })
+            .unwrap();
+            assert_eq!(json["code"], code.as_str());
+        }
     }
 
     #[test]

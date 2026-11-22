@@ -28,7 +28,7 @@
 //! every stdio frame is forwarded verbatim to the UDS socket and back
 //! (DESIGN.md §3: stdio frames are isomorphic to UDS frames).
 
-use std::io::{BufWriter, Read, Write};
+use std::io::BufWriter;
 use std::process::ExitCode;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -41,7 +41,8 @@ const USAGE: &str = "usage:
   viper-cli create              create the vault; master password on stdin
   viper-cli unlock              unlock the vault; master password on stdin
   viper-cli lock                lock the vault (keys zeroed)
-  viper-cli get <bookmark-id>/<record-name>   print the secret on stdout
+  viper-cli get [--wait N] <bookmark-id>/<record-name>   print the secret on stdout
+                  (queues while locked or awaiting a 🔔 decision; --wait N bounds that to N seconds)
   viper-cli list                list vault metadata (full capability only)
   viper-cli pairing approve <fingerprint>     approve a pending client (out-of-band)
   viper-cli pairing revoke <fingerprint>      revoke a client, effective immediately
@@ -78,9 +79,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             master_password: read_password()?,
         },
         Some("lock") if args.len() == 1 => Request::Lock,
-        Some("get") if args.len() == 2 => Request::Get {
-            reference: args[1].clone(),
-        },
+        Some("get") => parse_get_args(&args[1..])?,
         Some("list") if args.len() == 1 => Request::List,
         Some("pairing") if args.len() == 3 && args[1] == "approve" => Request::ApproveClient {
             fingerprint: args[2].clone(),
@@ -118,6 +117,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 for r in b.records {
                     println!("{}/{}\t{}", b.bookmark_id, r.name, b.title);
                 }
+            }
+            Ok(())
+        }
+        // The cli never asks for prompts (that's the extension's channel);
+        // the arm exists for exhaustiveness.
+        Response::Prompts { prompts } => {
+            for p in prompts {
+                println!("{}\t{}\t{}", p.id, p.client, p.reference);
             }
             Ok(())
         }
@@ -162,6 +169,39 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Parse `get` arguments: `get <条目引用> [--wait N]` (flag order-free).
+/// `--wait N` bounds the locked/🔔-prompt queueing to N seconds
+/// (spec story 10); absent = wait indefinitely (story 9).
+fn parse_get_args(args: &[String]) -> Result<Request, String> {
+    let mut reference: Option<String> = None;
+    let mut wait_seconds: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--wait" {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| "--wait needs a number of seconds".to_string())?;
+            let seconds: u64 = value
+                .parse()
+                .map_err(|_| format!("--wait needs a non-negative integer, got {value:?}"))?;
+            if wait_seconds.replace(seconds).is_some() {
+                return Err("--wait given twice".to_string());
+            }
+            i += 2;
+        } else if reference.is_none() {
+            reference = Some(args[i].clone());
+            i += 1;
+        } else {
+            return Err(USAGE.to_string());
+        }
+    }
+    let reference = reference.ok_or_else(|| USAGE.to_string())?;
+    Ok(Request::Get {
+        reference,
+        wait_seconds,
+    })
 }
 
 /// The master password arrives on stdin (single line); the buffer is

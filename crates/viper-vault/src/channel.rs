@@ -499,6 +499,7 @@ mod tests {
             &mut a,
             &Request::Get {
                 reference: "id/name".into(),
+                wait_seconds: None,
             },
         )
         .unwrap();
@@ -506,7 +507,8 @@ mod tests {
         assert_eq!(
             req,
             Request::Get {
-                reference: "id/name".into()
+                reference: "id/name".into(),
+                wait_seconds: None,
             }
         );
         write_json_frame(&mut b, &Response::Ok).unwrap();

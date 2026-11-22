@@ -113,6 +113,7 @@ fn get(core: &CoreHandle, id: &Identity, reference: &str) -> Response {
         id,
         &Request::Get {
             reference: reference.into(),
+            wait_seconds: None,
         },
     )
 }
@@ -541,11 +542,18 @@ fn locked_vault_lists_metadata_and_rejects_writes_over_the_wire() {
     assert_eq!(bookmarks[0].records[0].name, "api-key");
     assert_eq!(bookmarks[0].records[0].template, RecordTemplate::Secret);
 
-    // …while ciphertext fields are unreadable and every write is rejected.
+    // …while ciphertext fields queue behind unlock (§7.4, ticket 07 — a
+    // bounded wait times out clearly) and every write is rejected.
     assert!(matches!(
-        get(&core, &alice, &format!("{bid}/api-key")),
+        core.call(
+            &alice,
+            &Request::Get {
+                reference: format!("{bid}/api-key"),
+                wait_seconds: Some(1),
+            },
+        ),
         Response::Error {
-            code: ErrorCode::Locked,
+            code: ErrorCode::WaitTimeout,
             ..
         }
     ));
@@ -636,8 +644,10 @@ fn get_exposed_client_cannot_manage() {
         panic!("create failed")
     };
 
-    // A cli client approved as get-exposed (ADR-0003): get works, but
-    // every management operation is forbidden (story 21).
+    // A cli client approved as get-exposed (ADR-0003): get of a
+    // socketExposure-permitted record works, but every management
+    // operation is forbidden (story 21). The record defaults to ⛔
+    // (ticket 07): refused until the fingerprint is whitelisted (✅).
     let cli = Identity::generate();
     let cli_fp = cli.fingerprint();
     assert!(
@@ -655,6 +665,24 @@ fn get_exposed_client_cannot_manage() {
             &alice,
             &Request::ApproveClient {
                 fingerprint: cli_fp.clone(),
+            },
+        ),
+        Response::Ok
+    );
+    assert!(matches!(
+        get(&core, &cli, &reference),
+        Response::Error {
+            code: ErrorCode::Denied,
+            ..
+        }
+    ));
+    assert_eq!(
+        core.call(
+            &alice,
+            &Request::SetSocketExposure {
+                bookmark_id: bid.clone(),
+                name: "api-key".into(),
+                exposure: SocketExposure::allow(vec![cli_fp.clone()]),
             },
         ),
         Response::Ok

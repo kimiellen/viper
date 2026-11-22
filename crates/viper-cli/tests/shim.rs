@@ -277,8 +277,9 @@ fn shim_forwards_full_extension_session_verbatim() {
         reference
     };
 
-    // Lock button: secret fetches are rejected, but the plaintext metadata
-    // stays readable while locked (DESIGN.md §7.4).
+    // Lock button: secret fetches QUEUE while locked (§7.4, ticket 07) —
+    // a bounded wait times out clearly — but the plaintext metadata stays
+    // readable.
     assert_eq!(call(pipe, &mut session, &Request::Lock), Response::Ok);
     assert!(matches!(
         call(
@@ -286,10 +287,11 @@ fn shim_forwards_full_extension_session_verbatim() {
             &mut session,
             &Request::Get {
                 reference: reference.clone(),
+                wait_seconds: Some(1),
             }
         ),
         Response::Error {
-            code: ErrorCode::Locked,
+            code: ErrorCode::WaitTimeout,
             ..
         }
     ));
@@ -334,7 +336,8 @@ fn shim_forwards_full_extension_session_verbatim() {
             pipe,
             &mut session,
             &Request::Get {
-                reference: reference.clone()
+                reference: reference.clone(),
+            wait_seconds: None
             }
         ),
         Response::Secret {

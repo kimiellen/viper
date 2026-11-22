@@ -119,6 +119,19 @@ fn get(core: &CoreHandle, id: &Identity, reference: &str) -> Response {
         id,
         &Request::Get {
             reference: reference.into(),
+            wait_seconds: None,
+        },
+    )
+}
+
+/// As [`get`], but bounded: `get --wait N` semantics (spec story 10) —
+/// the fetch queues at most `seconds` while locked/prompt-pending.
+fn get_waiting(core: &CoreHandle, id: &Identity, reference: &str, seconds: u64) -> Response {
+    core.call(
+        id,
+        &Request::Get {
+            reference: reference.into(),
+            wait_seconds: Some(seconds),
         },
     )
 }
@@ -182,19 +195,19 @@ fn full_lifecycle_over_the_wire() {
         }
     ));
 
-    // Lock: the same request is now rejected with a clear code (queueing
-    // semantics arrive with ticket 07).
+    // Lock: secret fetches now QUEUE (§7.4, ticket 07) instead of
+    // erroring — a bounded wait surfaces the clear wait-timeout code.
     assert_eq!(core.call(&alice, &Request::Lock), Response::Ok);
-    let err = get(&core, &alice, &reference);
+    let err = get_waiting(&core, &alice, &reference, 1);
     assert!(
         matches!(
             err,
             Response::Error {
-                code: ErrorCode::Locked,
+                code: ErrorCode::WaitTimeout,
                 ..
             }
         ),
-        "locked get must be rejected, got {err:?}"
+        "locked get must queue then time out, got {err:?}"
     );
 
     // Wrong password is a clear rejection; the vault stays locked.
@@ -211,9 +224,9 @@ fn full_lifecycle_over_the_wire() {
         }
     ));
     assert!(matches!(
-        get(&core, &alice, &reference),
+        get_waiting(&core, &alice, &reference, 1),
         Response::Error {
-            code: ErrorCode::Locked,
+            code: ErrorCode::WaitTimeout,
             ..
         }
     ));
@@ -430,12 +443,15 @@ fn vault_survives_core_restart() {
             state: VaultState::Locked
         }
     );
+    // The vault boots locked: a bounded get queues and times out
+    // (§7.4 queueing, ticket 07).
     assert!(matches!(
         call(&Request::Get {
-            reference: reference.clone()
+            reference: reference.clone(),
+            wait_seconds: Some(1)
         }),
         Response::Error {
-            code: ErrorCode::Locked,
+            code: ErrorCode::WaitTimeout,
             ..
         }
     ));
@@ -446,7 +462,10 @@ fn vault_survives_core_restart() {
         Response::Ok
     );
     assert!(matches!(
-        call(&Request::Get { reference }),
+        call(&Request::Get {
+            reference,
+            wait_seconds: None
+        }),
         Response::Secret { content, .. } if content == "persisted"
     ));
     child.kill().ok();

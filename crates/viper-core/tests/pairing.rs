@@ -155,6 +155,7 @@ fn pairing_capability_audit_lifecycle() {
         Request::List,
         Request::Get {
             reference: reference.clone(),
+            wait_seconds: None,
         },
     ] {
         assert!(
@@ -185,12 +186,41 @@ fn pairing_capability_audit_lifecycle() {
     .unwrap();
     assert_eq!(clients["clients"][&cli_fp]["capability"], "get-exposed");
 
+    // The record is ⛔ by default (spec story 22, ticket 07): even an
+    // approved get-exposed client is refused…
+    assert!(matches!(
+        rig.call(
+            &cli,
+            &Request::Get {
+                reference: reference.clone(),
+                wait_seconds: None,
+            }
+        ),
+        Response::Error {
+            code: ErrorCode::Denied,
+            ..
+        }
+    ));
+    // …until the user whitelists the fingerprint on the record (✅).
+    let (bookmark_id, name) = reference.split_once('/').unwrap();
+    assert_eq!(
+        rig.call(
+            &shim,
+            &Request::SetSocketExposure {
+                bookmark_id: bookmark_id.into(),
+                name: name.into(),
+                exposure: viper_vault::model::SocketExposure::allow(vec![cli_fp.clone()]),
+            }
+        ),
+        Response::Ok
+    );
     // Now get by 条目引用 works…
     assert_eq!(
         rig.call(
             &cli,
             &Request::Get {
-                reference: reference.clone()
+                reference: reference.clone(),
+            wait_seconds: None
             }
         ),
         Response::Secret {
@@ -277,7 +307,8 @@ fn pairing_capability_audit_lifecycle() {
         rig.call(
             &cli,
             &Request::Get {
-                reference: reference.clone()
+                reference: reference.clone(),
+            wait_seconds: None
             }
         ),
         Response::Error {
@@ -287,10 +318,22 @@ fn pairing_capability_audit_lifecycle() {
     ));
 
     // The pairing/audit state never touches vault.json (spec story 43).
+    // Note: the ✅ whitelist — record POLICY, synced with the vault —
+    // legitimately names client fingerprints (ticket 06's socketExposure);
+    // what stays local is the pairing state itself (clients.json
+    // capability bindings) and the audit trail.
     let vault_text =
         std::fs::read_to_string(rig.data_dir.join("viper/vault.json")).unwrap();
-    assert!(!vault_text.contains(&cli_fp));
+    assert!(!vault_text.contains("get-exposed"));
     assert!(!vault_text.contains(&shim_fp));
+    assert!(
+        rig.data_dir.join("viper/clients.json").exists(),
+        "pairing state is a separate local file"
+    );
+    assert!(
+        rig.data_dir.join("viper/audit.log").exists(),
+        "audit state is a separate local file"
+    );
 }
 
 /// Approving a fingerprint that never connected is a clear not-found.

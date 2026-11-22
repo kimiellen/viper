@@ -77,6 +77,7 @@ fn assert_read_only_stall(dir: &std::path::Path, bad_bytes: &[u8]) {
         },
         Request::Get {
             reference: "x/y".into(),
+            wait_seconds: None,
         },
     ] {
         assert!(
@@ -228,6 +229,7 @@ fn get(core: &mut Core, fp: &str, reference: &str) -> Response {
     core.handle(
         &Request::Get {
             reference: reference.into(),
+            wait_seconds: None,
         },
         fp,
     )
