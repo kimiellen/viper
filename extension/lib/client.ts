@@ -94,6 +94,25 @@ export class ViperClient {
     return this.channel.call({ op: 'list' });
   }
 
+  // ── Pairing administration (DESIGN.md §3): out-of-band approval from
+  // any local client; the core derives the bound capability. ───────────
+
+  /** Approve a registered fingerprint (`viper-cli pairing approve`). */
+  approveClient(fingerprint: string): Promise<Response> {
+    return this.channel.call({ op: 'approve-client', fingerprint });
+  }
+
+  /** Revoke a client, effective immediately. */
+  revokeClient(fingerprint: string): Promise<Response> {
+    return this.channel.call({ op: 'revoke-client', fingerprint });
+  }
+
+  /** The pairing registry (pending fingerprints to approve, approved
+   *  clients with their derived capabilities). */
+  listClients(): Promise<Response> {
+    return this.channel.call({ op: 'list-clients' });
+  }
+
   // ── Bookmark CRUD (spec stories 11–13; ticket 06). All writes require
   // an unlocked vault; the core enforces uniqueness and persists. ────────
 

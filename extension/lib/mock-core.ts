@@ -24,8 +24,20 @@ interface QueuedGet {
   resolve: (response: Response) => void;
 }
 
-interface MockRecord {
+/** One entry in the mock pairing registry (wire.rs ClientInfo). */
+interface MockClient {
+  fingerprint: string;
   name: string;
+  state: 'pending' | 'approved';
+  /** Derived by the core on approval: shim identity → `full`,
+   *  anything else → `get-exposed` (ADR-0003). */
+  capability?: 'full' | 'get-exposed';
+}
+
+/** The shim's dedicated identity fingerprint in the mock registry. */
+const SHIM_FINGERPRINT = 'shim';
+
+interface MockRecord {  name: string;
   template: 'note' | 'secret' | 'ssh-key';
   /** The served payload: note content / secret content / ssh private key. */
   content: string;
@@ -79,6 +91,8 @@ export class MockCore {
   private password: string | null = null;
   private bookmarks: MockBookmark[] = [];
   private paired: boolean;
+  /** Pairing registry (`list-clients`); the shim entry mirrors `paired`. */
+  private clients: MockClient[];
   private nextId = 1;
   private nextTagId = 1;
   private now = 1_700_000_000_000;
@@ -99,6 +113,14 @@ export class MockCore {
 
   constructor(opts: { paired?: boolean; vault?: { password: string } } = {}) {
     this.paired = opts.paired ?? false;
+    this.clients = [
+      {
+        fingerprint: SHIM_FINGERPRINT,
+        name: 'viper extension shim',
+        state: this.paired ? 'approved' : 'pending',
+        ...(this.paired ? { capability: 'full' as const } : {}),
+      },
+    ];
     if (opts.vault) {
       this.state = 'locked';
       this.password = opts.vault.password;
@@ -115,6 +137,16 @@ export class MockCore {
   /** The out-of-band deploy step (`viper-cli pairing approve <fp>`). */
   approveShimOutOfBand(): void {
     this.paired = true;
+    const shim = this.clients.find((c) => c.fingerprint === SHIM_FINGERPRINT);
+    if (shim) {
+      shim.state = 'approved';
+      shim.capability = 'full';
+    }
+  }
+
+  /** Test hook: a local cli client registered, awaiting approval. */
+  registerPendingClient(fingerprint: string, name: string): void {
+    this.clients.push({ fingerprint, name, state: 'pending' });
   }
 
   /** Test hook: advance the mock clock (token TTL expiry, spec story 23). */
@@ -269,10 +301,18 @@ export class MockCore {
 
   private handle(request: Request): Response {
     this.requests.push(request);
+    // Pairing administration is accepted from ANY same-UID local client,
+    // regardless of pairing state (wire.rs Request::ListClients docs).
+    if (request.op === 'list-clients') {
+      return {
+        result: 'clients',
+        clients: this.clients.map((c) => ({ ...c })),
+      };
+    }
     if (!this.paired) {
       if (request.op === 'approve-client') {
         // First-run bootstrap: approval while zero clients are approved.
-        this.paired = true;
+        this.approveShimOutOfBand();
         return { result: 'ok' };
       }
       return {
@@ -282,6 +322,34 @@ export class MockCore {
       };
     }
     switch (request.op) {
+      case 'approve-client': {
+        const client = this.clients.find((c) => c.fingerprint === request.fingerprint);
+        if (!client) {
+          return {
+            result: 'error',
+            code: 'not-found',
+            message: `no registered client ${request.fingerprint}`,
+          };
+        }
+        client.state = 'approved';
+        // The capability is derived, never claimed (ADR-0003).
+        client.capability = client.fingerprint === SHIM_FINGERPRINT ? 'full' : 'get-exposed';
+        if (client.fingerprint === SHIM_FINGERPRINT) this.paired = true;
+        return { result: 'ok' };
+      }
+      case 'revoke-client': {
+        const before = this.clients.length;
+        this.clients = this.clients.filter((c) => c.fingerprint !== request.fingerprint);
+        if (this.clients.length === before) {
+          return {
+            result: 'error',
+            code: 'not-found',
+            message: `no registered client ${request.fingerprint}`,
+          };
+        }
+        if (request.fingerprint === SHIM_FINGERPRINT) this.paired = false;
+        return { result: 'ok' };
+      }
       case 'status':
         return { result: 'status', state: this.state };
       case 'create':

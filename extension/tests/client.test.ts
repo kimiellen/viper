@@ -99,3 +99,72 @@ describe('ViperClient contract', () => {
     expect(dup).toEqual({ result: 'error', code: 'duplicate', message: expect.any(String) });
   });
 });
+
+describe('list-clients (pairing registry mirror; wire.rs ListClients)', () => {
+  it('lists approved + pending clients; approve flips state and grants get-exposed', async () => {
+    const core = new MockCore({ paired: true });
+    const client = new ViperClient(core.channel());
+    core.registerPendingClient('fp-cli-alice', "alice's cli");
+
+    expect(await client.listClients()).toEqual({
+      result: 'clients',
+      clients: [
+        {
+          fingerprint: 'shim',
+          name: 'viper extension shim',
+          state: 'approved',
+          capability: 'full',
+        },
+        { fingerprint: 'fp-cli-alice', name: "alice's cli", state: 'pending' },
+      ],
+    });
+
+    // Out-of-band approval (`viper-cli pairing approve <fp>`): the core
+    // derives the capability — non-shim clients get `get-exposed`.
+    expect(await client.approveClient('fp-cli-alice')).toEqual({ result: 'ok' });
+    expect(await client.listClients()).toEqual({
+      result: 'clients',
+      clients: [
+        {
+          fingerprint: 'shim',
+          name: 'viper extension shim',
+          state: 'approved',
+          capability: 'full',
+        },
+        {
+          fingerprint: 'fp-cli-alice',
+          name: "alice's cli",
+          state: 'approved',
+          capability: 'get-exposed',
+        },
+      ],
+    });
+  });
+
+  it('list-clients answers ANY local client, even while the shim is unpaired', async () => {
+    // wire.rs: pairing administration ops are accepted regardless of
+    // pairing state — peercred already proves the caller is local.
+    const core = new MockCore();
+    const client = new ViperClient(core.channel());
+    core.registerPendingClient('fp-cli-bob', "bob's cli");
+    const listed = await client.listClients();
+    expect(listed.result).toBe('clients');
+    if (listed.result !== 'clients') throw new Error('unreachable');
+    expect(listed.clients).toEqual([
+      { fingerprint: 'shim', name: 'viper extension shim', state: 'pending' },
+      { fingerprint: 'fp-cli-bob', name: "bob's cli", state: 'pending' },
+    ]);
+  });
+
+  it('revoke removes the client from the registry', async () => {
+    const core = new MockCore({ paired: true });
+    const client = new ViperClient(core.channel());
+    core.registerPendingClient('fp-cli-alice', "alice's cli");
+    await client.approveClient('fp-cli-alice');
+    expect(await client.revokeClient('fp-cli-alice')).toEqual({ result: 'ok' });
+    const listed = await client.listClients();
+    if (listed.result !== 'clients') throw new Error('unreachable');
+    expect(listed.clients.map((c) => c.fingerprint)).toEqual(['shim']);
+  });
+});
+
