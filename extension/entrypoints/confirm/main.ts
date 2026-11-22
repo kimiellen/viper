@@ -163,7 +163,7 @@ async function main(): Promise<void> {
         .finally(() => window.close());
     };
     input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') submit();
+      if (event.key === 'Enter' && !event.isComposing) submit();
     });
     $('g-btn-cancel').addEventListener('click', () => window.close());
     $('g-btn-ok').addEventListener('click', submit);
