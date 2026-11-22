@@ -433,6 +433,21 @@ export class MockCore {
         this.prompts = this.prompts.filter((p) => p !== prompt);
         return { result: 'ok' };
       }
+      case 'touch': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return {
+            result: 'error',
+            code: 'not-found',
+            message: `no bookmark with id ${request.bookmark_id}`,
+          };
+        }
+        // Usage signal, not a content edit: updatedAt deliberately untouched.
+        bookmark.last_used_at = this.now;
+        return { result: 'ok' };
+      }
       case 'list':
         if (this.state === 'no-vault') {
           return { result: 'error', code: 'no-vault', message: 'no vault exists; create one first' };

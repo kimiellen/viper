@@ -105,6 +105,12 @@ export type Request =
   | { op: 'delete-record'; bookmark_id: string; name: string }
   /** 三态开关 (story 15): ⛔ / 🔔 / ✅ per client-fingerprint whitelist. */
   | { op: 'set-socket-exposure'; bookmark_id: string; name: string; exposure: SocketExposure }
+  /**
+   * Refresh 使用 时间 (`lastUsedAt`): fired when a bookmark is opened in
+   * the browser or added to a tab group. A usage signal, not an edit —
+   * `updatedAt` is deliberately NOT bumped. Unlocked vault + `full` only.
+   */
+  | { op: 'touch'; bookmark_id: string }
   /** `git init -b main` in the data dir (spec story 32; `full` only). */
   | { op: 'git-init' }
   /** `git remote add origin <remote>` (settings-page remote address). */

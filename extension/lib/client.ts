@@ -175,6 +175,12 @@ export class ViperClient {
     });
   }
 
+  /** Refresh 使用 时间 (`lastUsedAt`) — bookmark opened in the browser or
+   *  added to a tab group. Usage signal only; `updatedAt` untouched. */
+  touch(bookmarkId: string): Promise<Response> {
+    return this.channel.call({ op: 'touch', bookmark_id: bookmarkId });
+  }
+
   /** Manual git sync (ADR-0002): thin wrappers, no policy. */
 
   gitInit(): Promise<Response> {
