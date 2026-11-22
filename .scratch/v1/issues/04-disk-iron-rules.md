@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] 铁律一：解析失败 → 只读报错态（含 conflict markers 场景），无自动覆盖
 - [x] 铁律二：写失败 → 内存继续服务 + 报错 + 重试，进程不退出

@@ -4,13 +4,13 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] viper-core 常驻 daemon，监听 UDS（0600），peercred/`/proc` 校验同 UID
-- [ ] wire 加密：X25519 身份密钥对（私钥 0600）+ ephemeral X25519 → HKDF-SHA256 → AES-GCM-256，AAD 绑定 `{id, session}`
-- [ ] 协议消息为 viper-vault 中的 serde 类型（建库/解锁/落锁/put secret/get by 条目引用）
-- [ ] 内存模型为运行时真源，文件为快照；密钥仅内存、mlock、锁定即清零
-- [ ] 条目引用 `<bookmark-id>/<record-name>` 解析（不用可变 title）
-- [ ] viper-cli 子命令：建库（创建主密码）、unlock、lock、get
-- [ ] 锁定态 get 返回明确拒绝（排队语义在 07）
-- [ ] 集成测试：spawn 真 core，走完整生命周期
+- [x] viper-core 常驻 daemon，监听 UDS（0600），peercred/`/proc` 校验同 UID
+- [x] wire 加密：X25519 身份密钥对（私钥 0600）+ ephemeral X25519 → HKDF-SHA256 → AES-GCM-256，AAD 绑定 `{id, session}`
+- [x] 协议消息为 viper-vault 中的 serde 类型（建库/解锁/落锁/put secret/get by 条目引用）
+- [x] 内存模型为运行时真源，文件为快照；密钥仅内存、mlock、锁定即清零
+- [x] 条目引用 `<bookmark-id>/<record-name>` 解析（不用可变 title）
+- [x] viper-cli 子命令：建库（创建主密码）、unlock、lock、get
+- [x] 锁定态 get 返回明确拒绝（排队语义在 07）
+- [x] 集成测试：spawn 真 core，走完整生命周期

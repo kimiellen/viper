@@ -4,10 +4,10 @@
 
 **Blocked by:** 06
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] URL match 规则驱动的自动填充（自 vipper 迁移适配 core 通道）
-- [ ] 登录表单提交拦截 → 提示保存 → 写入 vault（自动路径序号后缀去重）
-- [ ] 锁定态填充请求引导用户解锁
-- [ ] 保存/填充行为不产生 socketExposure 以外的旁路（写路径统一经 core）
-- [ ] 测试：协议 mock 下填充匹配逻辑 + 保存拦截流
+- [x] URL match 规则驱动的自动填充（自 vipper 迁移适配 core 通道）
+- [x] 登录表单提交拦截 → 提示保存 → 写入 vault（自动路径序号后缀去重）
+- [x] 锁定态填充请求引导用户解锁
+- [x] 保存/填充行为不产生 socketExposure 以外的旁路（写路径统一经 core）
+- [x] 测试：协议 mock 下填充匹配逻辑 + 保存拦截流

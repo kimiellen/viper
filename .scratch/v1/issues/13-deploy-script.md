@@ -4,12 +4,12 @@
 
 **Blocked by:** 07, 08, 09, 10, 11, 12
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 单脚本完成编译 + 二进制安装到 `~/.local/bin`
-- [ ] systemd user unit（Linux）/ launchd plist（macOS）写入并启用
-- [ ] native messaging manifest 注册到 Chrome 目录
-- [ ] 明确提示首次 `viper-cli pairing approve`
-- [ ] 引导首次明文导出（恢复合同起点）
-- [ ] XDG 布局（含 macOS 回退路径）
-- [ ] 干净环境端到端验收：脚本 → 自启 → 建库 → 取密闭环
+- [x] 单脚本完成编译 + 二进制安装到 `~/.local/bin`
+- [x] systemd user unit（Linux）/ launchd plist（macOS）写入并启用
+- [x] native messaging manifest 注册到 Chrome 目录
+- [x] 明确提示首次 `viper-cli pairing approve`
+- [x] 引导首次明文导出（恢复合同起点）
+- [x] XDG 布局（含 macOS 回退路径）
+- [x] 干净环境端到端验收：脚本 → 自启 → 建库 → 取密闭环
