@@ -234,7 +234,10 @@ export default defineBackground(() => {
         const watcher = new PromptWatcher(new ViperClient(channel));
         let knownPromptIds = new Set<string>();
         watcher.subscribe((prompts) => {
-          void browser.action.setBadgeText({ text: prompts.length > 0 ? '🔔' : '' });
+          // No browser action in this build (keyboard-first, vipper
+          // parity): the badge target does not exist. Prompts still
+          // surface through the confirm window below.
+          void browser.action?.setBadgeText({ text: prompts.length > 0 ? '🔔' : '' });
           const fresh = prompts.filter((p) => !knownPromptIds.has(p.id));
           knownPromptIds = new Set(prompts.map((p) => p.id));
           for (const prompt of fresh) {
