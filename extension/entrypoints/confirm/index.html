@@ -73,6 +73,18 @@
       </div>
       <p class="countdown" id="a-countdown"></p>
     </main>
+    <main id="panel-git-commit" hidden>
+      <h1>本地提交</h1>
+      <p class="lead">提交数据目录的全部改动（git add -A && git commit）。</p>
+      <div class="meta">
+        <input id="g-message" class="input" type="text" placeholder="提交信息（留空 = viper: snapshot <时间戳>）" />
+      </div>
+      <p class="hint">Esc / 关闭本窗口 = 取消，不会提交任何内容。</p>
+      <div class="actions">
+        <button id="g-btn-cancel" class="btn btn-ghost" type="button">取消</button>
+        <button id="g-btn-ok" class="btn btn-primary" type="button">提交</button>
+      </div>
+    </main>
     <div id="expired" hidden>
       <p id="expired-reason">该请求已失效。</p>
     </div>

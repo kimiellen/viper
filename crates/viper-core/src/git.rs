@@ -112,6 +112,85 @@ pub fn push(bin: &OsStr, dir: &Path) -> std::io::Result<GitOutput> {
     run(bin, dir, &["push"])
 }
 
+/// `git fetch` pass-through — the ONLY network git operation the core
+/// may run without a button press (ADR-0002 修正：manage UI 打开时可执行
+/// 一次只读 fetch)。It updates remote-tracking refs only: no working-tree
+/// change, no merge, no commit. Still returned verbatim like every other
+/// git run.
+pub fn fetch(bin: &OsStr, dir: &Path) -> std::io::Result<GitOutput> {
+    run(bin, dir, &["fetch"])
+}
+
+/// Full git state driving the wui three-button UI (commit / push /
+/// pull): everything the color logic needs, computed LOCALLY (porcelain
+/// status + rev-list counts — no network).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncStatus {
+    /// The data directory is a git repo.
+    pub initialized: bool,
+    /// `[remote "origin"]` has a url (from the on-disk git config).
+    pub remote_configured: bool,
+    /// `git status --porcelain` is non-empty: uncommitted changes
+    /// (untracked files included, e.g. vault.json before the first
+    /// commit).
+    pub dirty: bool,
+    /// Commits on HEAD not on `origin/main` (push candidates).
+    pub ahead: u32,
+    /// Commits on `origin/main` not on HEAD (pull candidates).
+    pub behind: u32,
+}
+
+/// Compute the [`SyncStatus`]. Initialization and the remote are read
+/// from the filesystem like [`status`] (works with git uninstalled and
+/// without spawning anything when there is no repo — story 31);
+/// dirty/ahead/behind need the git binary once a repo exists.
+///
+/// Counts are taken against `origin/main`, not `@{upstream}`: viper's
+/// own buttons run bare `git push` (no `-u`), so an upstream is usually
+/// not configured; ADR-0002 mandates the single `main` branch. When the
+/// ref does not exist yet (fresh repo, never fetched) the counts are
+/// `(0, 0)` — the buttons fall back to their in-sync color.
+pub fn sync_status(bin: &OsStr, dir: &Path) -> std::io::Result<SyncStatus> {
+    let (initialized, remote) = status(dir);
+    if !initialized {
+        return Ok(SyncStatus {
+            initialized: false,
+            remote_configured: false,
+            dirty: false,
+            ahead: 0,
+            behind: 0,
+        });
+    }
+    let porcelain = run(bin, dir, &["status", "--porcelain"])?;
+    let dirty = !porcelain.stdout.trim().is_empty();
+    let (ahead, behind) = match run(
+        bin,
+        dir,
+        &["rev-list", "--left-right", "--count", "origin/main...HEAD"],
+    )? {
+        out if out.exit_code == 0 => parse_ahead_behind(&out.stdout),
+        _ => (0, 0),
+    };
+    Ok(SyncStatus {
+        initialized: true,
+        remote_configured: remote.is_some(),
+        dirty,
+        ahead,
+        behind,
+    })
+}
+
+/// Parse `git rev-list --left-right --count origin/main...HEAD` output:
+/// `"<behind>\t<ahead>"` (left = only on origin/main, right = only on
+/// HEAD). Unparseable output is `(0, 0)` — viper never interprets git
+/// output beyond this count pair.
+fn parse_ahead_behind(stdout: &str) -> (u32, u32) {
+    let mut parts = stdout.split_whitespace();
+    let behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (ahead, behind)
+}
+
 /// Git state driving the settings UI grey logic (spec story 33):
 /// `(repo_initialized, configured_origin_url)`.
 ///
@@ -292,6 +371,192 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = init(OsStr::new("/nonexistent/git"), dir.path());
         assert!(result.is_err());
+    }
+
+    /// Write a mock git script with a custom body (argv still logged,
+    /// one invocation per line, to `<dir>/argv.log`).
+    fn mock_git_script(dir: &Path, body: &str) -> OsString {
+        let script = dir.join("mock-git.sh");
+        let tmp = dir.join("mock-git.tmp");
+        std::fs::write(
+            &tmp,
+            format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n{body}", dir.join("argv.log").display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::rename(&tmp, &script).unwrap();
+        script.into_os_string()
+    }
+
+    #[test]
+    fn fetch_is_a_bare_read_only_pass_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = mock_git(dir.path(), None);
+        let out = fetch(OsStr::new(&bin), dir.path()).unwrap();
+        // Read-only (ADR-0002 修正：manage UI 打开时唯一允许的自动网络
+        // 操作) — exactly `git fetch`, no merge/pull side effects.
+        assert_eq!(argv_log(dir.path()), ["fetch"]);
+        assert_eq!(out.exit_code, 0);
+    }
+
+    #[test]
+    fn sync_status_uninitialized_without_dotgit_never_invokes_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = mock_git(dir.path(), None);
+        let s = sync_status(OsStr::new(&bin), dir.path()).unwrap();
+        assert_eq!(
+            s,
+            SyncStatus {
+                initialized: false,
+                remote_configured: false,
+                dirty: false,
+                ahead: 0,
+                behind: 0,
+            }
+        );
+        // No repo → the git binary is never spawned (git optional, story 31).
+        assert_eq!(argv_log(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sync_status_reports_dirty_and_ahead_behind_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotgit = dir.path().join(".git");
+        std::fs::create_dir(&dotgit).unwrap();
+        std::fs::write(
+            dotgit.join("config"),
+            "[remote \"origin\"]\n\turl = git@gitea.local:me/vault.git\n",
+        )
+        .unwrap();
+        let bin = mock_git_script(
+            dir.path(),
+            "if [ \"$1\" = \"status\" ]; then echo ' M vault.json'; exit 0; fi\n\
+             if [ \"$1\" = \"rev-list\" ]; then printf '2\\t3\\n'; exit 0; fi\n\
+             exit 0\n",
+        );
+        let s = sync_status(OsStr::new(&bin), dir.path()).unwrap();
+        assert_eq!(
+            s,
+            SyncStatus {
+                initialized: true,
+                remote_configured: true,
+                dirty: true,
+                ahead: 3,
+                behind: 2,
+            }
+        );
+        assert_eq!(
+            argv_log(dir.path()),
+            ["status --porcelain", "rev-list --left-right --count origin/main...HEAD"]
+        );
+    }
+
+    #[test]
+    fn sync_status_clean_tree_and_no_upstream_ref_yields_zero_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(&dir.path().join(".git")).unwrap();
+        let bin = mock_git_script(
+            dir.path(),
+            "if [ \"$1\" = \"status\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"rev-list\" ]; then echo 'fatal: bad revision' >&2; exit 128; fi\n\
+             exit 0\n",
+        );
+        let s = sync_status(OsStr::new(&bin), dir.path()).unwrap();
+        assert_eq!(
+            s,
+            SyncStatus {
+                initialized: true,
+                remote_configured: false,
+                dirty: false,
+                ahead: 0,
+                behind: 0,
+            }
+        );
+    }
+
+    /// Real-git sync-status math: commit ahead of a fetched origin/main
+    /// is ahead=1; a modified vault.json is dirty; a committed tree is
+    /// clean.
+    #[test]
+    fn sync_status_with_real_git_counts_against_origin_main() {
+        let bin = OsStr::new("git");
+        let probe = tempfile::tempdir().unwrap();
+        if run(bin, probe.path(), &["--version"]).is_err() {
+            eprintln!("git not installed; skipping real-git test");
+            return;
+        }
+        // A bare "remote" with one commit on main.
+        let remote = tempfile::tempdir().unwrap();
+        let seed = tempfile::tempdir().unwrap();
+        for (d, args) in [
+            (remote.path(), &["init", "--bare", "-b", "main"][..]),
+            (seed.path(), &["init", "-b", "main"][..]),
+            (seed.path(), &["config", "user.name", "viper test"][..]),
+            (seed.path(), &["config", "user.email", "viper@test"][..]),
+        ] {
+            assert_eq!(run(bin, d, args).unwrap().exit_code, 0);
+        }
+        std::fs::write(seed.path().join("vault.json"), "{}\n").unwrap();
+        assert_eq!(run(bin, seed.path(), &["add", "-A"]).unwrap().exit_code, 0);
+        assert_eq!(run(bin, seed.path(), &["commit", "-m", "init"]).unwrap().exit_code, 0);
+        assert_eq!(
+            run(bin, seed.path(), &["push", remote.path().to_str().unwrap(), "main"])
+                .unwrap()
+                .exit_code,
+            0
+        );
+
+        // The data directory: a clone of that remote.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            run(bin, dir.path(), &["clone", remote.path().to_str().unwrap(), "."])
+                .unwrap()
+                .exit_code,
+            0
+        );
+        for args in [
+            &["config", "user.name", "viper test"][..],
+            &["config", "user.email", "viper@test"][..],
+        ] {
+            assert_eq!(run(bin, dir.path(), args).unwrap().exit_code, 0);
+        }
+
+        // In sync + clean.
+        let s = sync_status(bin, dir.path()).unwrap();
+        assert_eq!(
+            s,
+            SyncStatus { initialized: true, remote_configured: true, dirty: false, ahead: 0, behind: 0 }
+        );
+
+        // Local commit → ahead=1; then a dirty tree.
+        std::fs::write(dir.path().join("vault.json"), "{\"v\":2}\n").unwrap();
+        let s = sync_status(bin, dir.path()).unwrap();
+        assert!(s.dirty);
+        assert_eq!((s.ahead, s.behind), (0, 0));
+        assert_eq!(commit(bin, dir.path(), "snap").unwrap().exit_code, 0);
+        let s = sync_status(bin, dir.path()).unwrap();
+        assert_eq!(
+            s,
+            SyncStatus { initialized: true, remote_configured: true, dirty: false, ahead: 1, behind: 0 }
+        );
+
+        // A fetch after the remote moved → behind=1.
+        std::fs::write(seed.path().join("vault.json"), "{\"v\":3}\n").unwrap();
+        assert_eq!(run(bin, seed.path(), &["add", "-A"]).unwrap().exit_code, 0);
+        assert_eq!(run(bin, seed.path(), &["commit", "-m", "remote move"]).unwrap().exit_code, 0);
+        assert_eq!(
+            run(bin, seed.path(), &["push", remote.path().to_str().unwrap(), "main"])
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(fetch(bin, dir.path()).unwrap().exit_code, 0);
+        let s = sync_status(bin, dir.path()).unwrap();
+        assert_eq!((s.ahead, s.behind), (1, 1));
     }
 
     #[test]

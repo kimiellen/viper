@@ -3,6 +3,7 @@ import { defineBackground } from 'wxt/utils/define-background';
 
 import { ViperClient } from '../lib/client';
 import { ConfirmWindowManager } from '../lib/confirm-window';
+import { trackVaultWrites, type FlagStore } from '../lib/git-buttons';
 import { createGroupOpener } from '../lib/group-open';
 import { createGroupSync } from '../lib/group-sync';
 import { createGroupsStore, type GroupsStorageLike } from '../lib/groups';
@@ -36,6 +37,18 @@ import type { Request } from '../lib/protocol';
 
 /** Native messaging host name (see native-messaging/com.viper.shim.json). */
 const NATIVE_HOST = 'com.viper.shim';
+
+/** storage.local adapter for the extension-tracked git dirty flag (shared
+ *  by every surface: wui、content script、confirm、options 的写操作都经
+ *  background 中继，所以在这里统一置位）。 */
+const gitStore: FlagStore = {
+  async get(key: string): Promise<unknown> {
+    return (await browser.storage.local.get(key))[key];
+  },
+  async set(key: string, value: unknown): Promise<void> {
+    await browser.storage.local.set({ [key]: value });
+  },
+};
 
 /** Frames over a native messaging port: already JSON objects. */
 class PortFrameTransport implements FrameTransport {
@@ -196,7 +209,10 @@ export default defineBackground(() => {
     if (!controllerPromise) {
       controllerPromise = (async () => {
         const port = browser.runtime.connectNative(NATIVE_HOST);
-        const channel = await NativeChannel.connect(new PortFrameTransport(port));
+        const raw = await NativeChannel.connect(new PortFrameTransport(port));
+        // 成功的 vault 写操作置位 dirty（commit 成功后由 wui 清除；打开
+        // wui 时再按 sync-status porcelain 校准）。
+        const channel = trackVaultWrites(raw, gitStore);
         const controller = new SessionController(new ViperClient(channel));
         // v1 interim (replaced by system signals in v1.1): lock the vault
         // when the screen locks.

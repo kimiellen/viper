@@ -287,6 +287,16 @@ pub enum Request {
     /// Git state driving the settings UI grey logic (spec story 33):
     /// repo initialized? remote configured?
     GitStatus,
+    /// Full git state for the wui three-button UI: initialized, remote
+    /// configured, dirty (porcelain), ahead/behind vs `origin/main` —
+    /// all computed LOCALLY (no network). Management op: `full`
+    /// capability only.
+    GitSyncStatus,
+    /// `git fetch` pass-through — read-only network op; the ONLY
+    /// automatic network git operation permitted (ADR-0002 修正: the
+    /// manage UI fires one silent fetch on open). Management op: `full`
+    /// capability only.
+    GitFetch,
 
     // ── Autofill & save interception (spec stories 13, 17; ticket 08) ───
     /// Fetch a bookmark's decrypted login accounts for autofill. A secret
@@ -426,6 +436,16 @@ pub enum Response {
     GitStatus {
         initialized: bool,
         remote: Option<String>,
+    },
+    /// `git-sync-status` response: the full local git state for the wui
+    /// three-button color logic (dirty from porcelain, ahead/behind vs
+    /// `origin/main`; both `(0, 0)` when the ref does not exist yet).
+    GitSyncStatus {
+        initialized: bool,
+        remote_configured: bool,
+        dirty: bool,
+        ahead: u32,
+        behind: u32,
     },
     /// A git operation ran; raw exit code + stdout/stderr, verbatim
     /// (ADR-0002: viper interprets nothing, the user resolves everything).
@@ -910,6 +930,8 @@ mod tests {
             (Request::GitPull, "git-pull"),
             (Request::GitPush, "git-push"),
             (Request::GitStatus, "git-status"),
+            (Request::GitSyncStatus, "git-sync-status"),
+            (Request::GitFetch, "git-fetch"),
         ] {
             let json = serde_json::to_value(&request).unwrap();
             assert_eq!(json["op"], tag);
@@ -921,6 +943,18 @@ mod tests {
         .unwrap();
         assert_eq!(status["result"], "git-status");
         assert_eq!(status["initialized"], true);
+        let sync = serde_json::to_value(Response::GitSyncStatus {
+            initialized: true,
+            remote_configured: true,
+            dirty: true,
+            ahead: 2,
+            behind: 1,
+        })
+        .unwrap();
+        assert_eq!(sync["result"], "git-sync-status");
+        assert_eq!(sync["dirty"], true);
+        assert_eq!(sync["ahead"], 2);
+        assert_eq!(sync["behind"], 1);
         let output = serde_json::to_value(Response::GitOutput {
             command: "git push".into(),
             exit_code: 1,
