@@ -231,7 +231,7 @@ fn bad_import_writes_not_a_single_byte() {
         Response::Ok
     );
     let bookmark_id = seed_bookmark(&mut core, &fp, "mail");
-    let before = std::fs::read(vault_path(dir.path())).unwrap();
+    let mut before = std::fs::read(vault_path(dir.path())).unwrap();
 
     // Every flavour of bad document is rejected with nothing written:
     // garbage JSON, wrong envelope constants, duplicate titles (iron rule
@@ -268,6 +268,10 @@ fn bad_import_writes_not_a_single_byte() {
             &fp,
         );
         assert!(matches!(r, Response::Secret { .. }), "{r:?}");
+        // A served get is a 使用 (wave-1): it auto-touches lastUsedAt and
+        // writes through — re-baseline so the NEXT bad import is still
+        // compared against a clean snapshot.
+        before = std::fs::read(vault_path(dir.path())).unwrap();
     }
 
     // Failed imports are audited with a non-ok result.

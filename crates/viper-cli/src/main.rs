@@ -191,6 +191,25 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 Err(format!("git exited with code {exit_code}"))
             }
         }
+        // The cli has no settings/audit/management-table subcommands
+        // (they are the extension's channel); the arms exist only for
+        // exhaustiveness.
+        Response::Settings {
+            auto_archive_days, ..
+        } => {
+            println!("autoArchiveDays: {auto_archive_days}");
+            Ok(())
+        }
+        Response::Audit { entries } => {
+            for e in entries {
+                println!("{}\t{}\t{}\t{}", e.time, e.client, e.reference, e.result);
+            }
+            Ok(())
+        }
+        Response::TagCreated { id } | Response::LinkedInfoCreated { id } => {
+            println!("{id}");
+            Ok(())
+        }
     }
 }
 
