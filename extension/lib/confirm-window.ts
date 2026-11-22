@@ -26,7 +26,7 @@ export interface ConfirmWindows {
     width: number;
     height: number;
     focused: boolean;
-  }): Promise<{ id?: number }>;
+  }): Promise<{ id?: number } | undefined>;
   remove(windowId: number): Promise<void>;
   onRemoved: {
     addListener(callback: (windowId: number) => void): void;
@@ -83,9 +83,10 @@ export class ConfirmWindowManager {
         height: CONFIRM_WINDOW_HEIGHT,
         focused: true,
       });
-      if (win.id === undefined) throw new Error('window without id');
-      entry.windowId = win.id;
-      this.authzByWindow.set(win.id, entry);
+      const windowId = win?.id;
+      if (windowId === undefined) throw new Error('window without id');
+      entry.windowId = windowId;
+      this.authzByWindow.set(windowId, entry);
     } catch {
       // 创建失败：提示仍在 core 里 pending；保留超时兜底，只是没有窗口。
     }
@@ -102,8 +103,9 @@ export class ConfirmWindowManager {
         height: CONFIRM_WINDOW_HEIGHT,
         focused: true,
       });
-      if (win.id === undefined) throw new Error('window without id');
-      this.pairWindowId = win.id;
+      const windowId = win?.id;
+      if (windowId === undefined) throw new Error('window without id');
+      this.pairWindowId = windowId;
     } catch {
       // 信息面板开不出来无害：配对批准本来就在 CLI 侧。
     }

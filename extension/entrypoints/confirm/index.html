@@ -20,6 +20,18 @@
 
       .hint { margin: 0 0 var(--space-3); font-size: var(--text-sm); color: var(--fg-muted); }
 
+      /* pair 面板：pending 客户端轮询列表（vipper confirm 的 viper 变体） */
+      #pair-list { margin: 0 0 var(--space-3); }
+      .pair-client {
+        display: flex; align-items: baseline; gap: var(--space-2);
+        padding: var(--space-2) var(--space-3); margin-bottom: var(--space-2);
+        background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md);
+      }
+      .pair-client-name { font-weight: var(--weight-medium); }
+      .pair-client-fp { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); }
+      .pair-client-state { color: var(--warning); font-size: var(--text-sm); }
+      #pair-empty { margin: 0 0 var(--space-3); padding: var(--space-3); color: var(--fg-muted); background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md); }
+
       .actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
       .countdown { margin: var(--space-2) 0 0; text-align: right; font-size: var(--text-sm); color: var(--fg-muted); }
 
@@ -29,14 +41,13 @@
   <body>
     <main id="panel" hidden>
       <h1>viper 配对请求</h1>
-      <p class="lead">通道 <strong id="f-name-lead">…</strong> 请求访问保管库。</p>
-      <dl class="meta">
-        <div><dt>名称</dt><dd id="f-name">…</dd></div>
-        <div><dt>指纹</dt><dd id="f-fp" class="mono">…</dd></div>
-      </dl>
+      <p class="lead">以下客户端已登记，等待配对批准。</p>
+      <div id="pair-list"></div>
+      <p id="pair-empty" hidden>当前没有待批准的客户端。</p>
       <p class="hint">
-        viper 的配对批准在 CLI 侧进行：请对该指纹执行
-        <code class="mono">viper-cli pairing approve</code>，批准后本通道自动可用。
+        viper 的配对批准在 CLI 侧进行：对对应指纹执行
+        <code class="mono">viper-cli pairing approve</code>，批准后通道自动可用。
+        本面板每 2s 刷新。
       </p>
       <div class="actions">
         <button id="btn-close" class="btn btn-ghost" type="button">关闭</button>
@@ -52,8 +63,8 @@
         <div><dt>时间</dt><dd id="a-at" class="mono">…</dd></div>
       </dl>
       <p class="hint">
-        「仅此一次」放行本次排队中的读取；「记住此客户端」把该条目转为 ✅ 永久允许此客户端指纹（条目引用不变）。
-        仅允许你主动发起的读取。
+        「仅此一次」放行本次排队中的读取；「记住此客户端」把该指纹并入条目 ✅ 白名单（既有客户端保留）。
+        60s 未决定自动拒绝；关闭本窗口（Esc）即拒绝。仅允许你主动发起的读取。
       </p>
       <div class="actions">
         <button id="a-btn-deny" class="btn btn-ghost" type="button">拒绝</button>

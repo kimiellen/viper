@@ -2,6 +2,7 @@ import { browser, type Browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
 
 import { ViperClient } from '../lib/client';
+import { ConfirmWindowManager } from '../lib/confirm-window';
 import { NativeChannel, type FrameTransport } from '../lib/native';
 import { PromptWatcher } from '../lib/prompts';
 import { SessionController, wireIdleLock } from '../lib/session-controller';
@@ -44,6 +45,8 @@ class PortFrameTransport implements FrameTransport {
 
 export default defineBackground(() => {
   let controllerPromise: Promise<SessionController> | null = null;
+  // 确认窗管理（vipper §7）：跟踪 windowId→prompt、关窗=拒绝、60s 超时。
+  let confirmWindows: ConfirmWindowManager | null = null;
 
   async function ensureController(): Promise<SessionController> {
     if (!controllerPromise) {
@@ -54,6 +57,17 @@ export default defineBackground(() => {
         // v1 interim (replaced by system signals in v1.1): lock the vault
         // when the screen locks.
         wireIdleLock(browser.idle, controller);
+        confirmWindows = new ConfirmWindowManager({
+          client: new ViperClient(channel),
+          windows: browser.windows,
+          confirmUrl: (query) => browser.runtime.getURL(`/confirm.html${query}`),
+        });
+        // Shim 自身待批准（`viper-cli pairing approve` 未跑）→ 信息型
+        // pair 面板：轮询 list-clients 展示 pending 客户端（例外：无
+        // 超时拒绝，配对批准在 CLI 侧）。
+        controller.subscribe((state) => {
+          if (state === 'pairing-pending') void confirmWindows?.openPair();
+        });
         // 🔔 prompt channel (ticket 07): poll the core for exposure
         // prompts; badge the action and surface the confirm window when
         // one arrives (the queued cli fetch waits for the decision).
@@ -64,12 +78,7 @@ export default defineBackground(() => {
           const fresh = prompts.filter((p) => !knownPromptIds.has(p.id));
           knownPromptIds = new Set(prompts.map((p) => p.id));
           for (const prompt of fresh) {
-            void browser.windows.create({
-              url: browser.runtime.getURL(`/confirm.html?kind=authz&req=${prompt.id}`),
-              type: 'popup',
-              width: 480,
-              height: 620,
-            });
+            void confirmWindows?.openAuthz(prompt.id);
           }
         });
         watcher.start();
@@ -87,6 +96,9 @@ export default defineBackground(() => {
   browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const request = message?.request as Request | undefined;
     if (message?.type !== 'core-request' || !request?.op) return undefined;
+    // 确认窗手动结案：清除 60s 超时兜底，页面随后自行 window.close()
+    // 时 onRemoved 不再补拒（vipper §7 关窗=拒绝语义只针对未结案提示）。
+    if (request.op === 'resolve-prompt') confirmWindows?.notifyResolved(request.id);
     (async () => {
       const controller = await ensureController();
       switch (request.op) {

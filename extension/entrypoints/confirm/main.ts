@@ -3,20 +3,26 @@ import { browser } from 'wxt/browser';
 import '../../lib/ui/base.css';
 
 import { isError, ViperClient } from '../../lib/client';
-import type { PromptInfo, Request, Response } from '../../lib/protocol';
+import { remainingSeconds, rememberClientWhitelist } from '../../lib/confirm-model';
+import { PairPanel } from '../../lib/pair-panel';
+import type { ClientInfo, PromptInfo, Request, Response } from '../../lib/protocol';
 import { applyTheme, loadPrefs } from '../../lib/ui/prefs';
 
 /**
  * 确认窗（vipper confirm 移植；spec story 22 的 🔔 提示收口）：
- * chrome.windows.create 拉起的独立小窗。
+ * chrome.windows.create 拉起的独立 440×380 popup。
  *
  * - kind=authz  授权确认：某客户端正排队读取某条私密记录
  *   （条目引用 `<bookmark-id>/<record-name>`）。「仅此一次」=
- *   resolve-prompt(allow)；「记住此客户端」= 先把该条目的
- *   socketExposure 置为 ✅ allow + 此指纹，再放行。
- * - kind=pair   配对确认：viper 的配对批准在 CLI 侧
- *   （`viper-cli pairing approve`），本面板只做说明（stub）。
+ *   resolve-prompt(allow)；「记住此客户端」= 把该指纹**并入**条目
+ *   现有 socketExposure 白名单（✅ allow），再放行。60s 倒计时与
+ *   background 的超时默认拒绝同口径；关窗 = 拒绝（background 的
+ *   windows.onRemoved 兜底）。
+ * - kind=pair   配对面板（例外，纯信息展示）：viper 的配对批准在
+ *   CLI 侧（`viper-cli pairing approve`），本面板轮询 list-clients
+ *   展示 pending 客户端，无超时拒绝。
  *
+ * 键盘：Tab 循环焦点（原生），Esc 取消（= 关窗 = authz 拒绝）。
  * 决定经 background 的 `core-request` 中继到 viper-core；提示存活由
  * `pending-prompts` 轮询确认（消失 = 已在他处结案）。
  */
@@ -79,15 +85,9 @@ async function decideAuthz(decision: 'once' | 'remember' | 'deny'): Promise<void
     return;
   }
   if (decision === 'remember') {
-    // ✅ 永久允许：把该条目的 socketExposure 置为 allow + 此指纹。
-    // 条目引用 = <bookmark-id>/<record-name>。
-    const slash = prompt.reference.indexOf('/');
-    const bookmarkId = prompt.reference.slice(0, slash);
-    const recordName = prompt.reference.slice(slash + 1);
-    const setRes = await client.setSocketExposure(bookmarkId, recordName, {
-      mode: 'allow',
-      clients: [prompt.client],
-    });
+    // ✅ 永久允许：把该指纹**并入**条目现有白名单（替换式会踢掉既有
+    // 客户端——已修复为合并）。
+    const setRes = await rememberClientWhitelist(client, prompt.reference, prompt.client);
     if (isError(setRes)) {
       showExpired(`记住客户端失败：${setRes.message}`);
       return;
@@ -101,16 +101,47 @@ async function decideAuthz(decision: 'once' | 'remember' | 'deny'): Promise<void
   window.close();
 }
 
+function renderPairClients(clients: ClientInfo[]): void {
+  const list = $('pair-list');
+  list.textContent = '';
+  $('pair-empty').hidden = clients.length > 0;
+  for (const c of clients) {
+    const item = document.createElement('div');
+    item.className = 'pair-client';
+    const name = document.createElement('span');
+    name.className = 'pair-client-name';
+    name.textContent = c.name;
+    const fp = document.createElement('span');
+    fp.className = 'pair-client-fp mono';
+    fp.textContent = c.fingerprint;
+    const state = document.createElement('span');
+    state.className = 'pair-client-state';
+    state.textContent = c.state === 'pending' ? '待批准' : c.state;
+    item.append(name, fp, state);
+    list.append(item);
+  }
+}
+
 async function main(): Promise<void> {
   // 主题与 manage/popup 一致（confirm 无语言切换，静态中文与 vipper 相同）
   const prefs = await loadPrefs();
   applyTheme(prefs.theme);
 
+  // 键盘：Esc 取消（authz 关窗即拒绝，由 background onRemoved 兜底）；
+  // Tab 循环为原生行为，不加其他绑定。
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') window.close();
+  });
+
   if (kind === 'pair') {
     $('panel').hidden = false;
     $('btn-close').addEventListener('click', () => window.close());
+    const panel = new PairPanel(client, { renderClients: renderPairClients });
+    panel.start();
+    window.addEventListener('unload', () => panel.stop());
     return;
   }
+
   const prompt = await readPrompt();
   if (!prompt) {
     showExpired('该请求已失效（可能已被处理、超时或核心已锁定）。');
@@ -120,13 +151,22 @@ async function main(): Promise<void> {
   $('a-btn-once').addEventListener('click', () => void decideAuthz('once'));
   $('a-btn-remember').addEventListener('click', () => void decideAuthz('remember'));
   $('a-btn-deny').addEventListener('click', () => void decideAuthz('deny'));
+  // 默认焦点在「拒绝」（取消语义，与 vipper 确认弹窗一致）。
+  $('a-btn-deny').focus();
 
-  // pending 存活轮询：他处结案即时反映
+  // 倒计时 + pending 存活轮询：超时/他处结案即时反映（background 侧
+  // 60s 默认拒绝收口）。
   setInterval(() => {
+    const remain = remainingSeconds(prompt.asked_at, Date.now());
+    if (remain <= 0) {
+      showExpired('请求已超时（60s 未决定，默认拒绝）。');
+      return;
+    }
+    $('a-countdown').textContent = `${remain}s 后自动拒绝`;
     void readPrompt().then((p) => {
       if (!p) showExpired('该请求已被处理。');
     });
-  }, 2000);
+  }, 1000);
 }
 
 void main();
