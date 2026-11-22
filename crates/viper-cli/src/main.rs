@@ -176,6 +176,22 @@ fn run(args: Vec<String>) -> Result<(), String> {
             println!("remote: {}", remote.as_deref().unwrap_or("(none)"));
             Ok(())
         }
+        // The cli has no sync-status subcommand (the wui three-button UI
+        // is its surface); the arm exists for exhaustiveness.
+        Response::GitSyncStatus {
+            initialized,
+            remote_configured,
+            dirty,
+            ahead,
+            behind,
+        } => {
+            println!("initialized: {initialized}");
+            println!("remote_configured: {remote_configured}");
+            println!("dirty: {dirty}");
+            println!("ahead: {ahead}");
+            println!("behind: {behind}");
+            Ok(())
+        }
         Response::GitOutput {
             command,
             exit_code,

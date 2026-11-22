@@ -462,6 +462,26 @@ impl Core {
                 let (initialized, remote) = git::status(self.store.dir());
                 Response::GitStatus { initialized, remote }
             }
+            // Full local sync state for the wui three-button UI (dirty +
+            // ahead/behind, computed locally — no network).
+            Request::GitSyncStatus => {
+                match git::sync_status(&self.git_bin, self.store.dir()) {
+                    Ok(s) => Response::GitSyncStatus {
+                        initialized: s.initialized,
+                        remote_configured: s.remote_configured,
+                        dirty: s.dirty,
+                        ahead: s.ahead,
+                        behind: s.behind,
+                    },
+                    Err(e) => error(
+                        ErrorCode::Internal,
+                        format!("failed to run git ({e}); is git installed?"),
+                    ),
+                }
+            }
+            // Read-only fetch (ADR-0002 修正: the ONLY automatic network
+            // git op; fired once by the manage UI on open).
+            Request::GitFetch => self.git_response(git::fetch(&self.git_bin, self.store.dir())),
             // Autofill (ticket 08): a secret read — audited per account,
             // like `get`.
             Request::GetAccounts { bookmark_id } => {
@@ -2895,6 +2915,23 @@ mod tests {
     }
 
     #[test]
+    fn git_sync_status_through_dispatch_uninitialized() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        // No repo in the data dir: everything false/zero, and the git
+        // binary is never spawned (works with git uninstalled).
+        assert_eq!(
+            core.handle(&Request::GitSyncStatus, &fp),
+            Response::GitSyncStatus {
+                initialized: false,
+                remote_configured: false,
+                dirty: false,
+                ahead: 0,
+                behind: 0,
+            }
+        );
+    }
+
+    #[test]
     fn git_ops_are_management_ops_full_capability_only() {
         let (mut core, _dir, fp) = core_with_full_client();
         // A get-exposed client is refused every git op (ADR-0003
@@ -2917,6 +2954,8 @@ mod tests {
             Request::GitPull,
             Request::GitPush,
             Request::GitStatus,
+            Request::GitSyncStatus,
+            Request::GitFetch,
         ] {
             assert!(
                 matches!(
