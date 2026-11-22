@@ -179,6 +179,27 @@ pub enum Request {
     /// Git state driving the settings UI grey logic (spec story 33):
     /// repo initialized? remote configured?
     GitStatus,
+
+    // ── Plaintext export / import + 恢复合同 (spec stories 30, 36–39;
+    // ADR-0001; ticket 11). Management ops: unlocked vault + `full`
+    // capability. ─────────────────────────────────────────────────────
+    /// Export the whole vault as deliberately-unencrypted JSON
+    /// (ADR-0001): the core decrypts every `$enc` field and returns the
+    /// document; the extension offers it as a download. Audited.
+    ExportPlaintext,
+    /// Import a plaintext export document: the WHOLE document is
+    /// validated first (structure + global title uniqueness +
+    /// per-bookmark record-name uniqueness — iron rule 3, zero bytes on
+    /// any error), then sensitive fields are re-encrypted under the
+    /// CURRENT key and the vault is atomically replaced. Audited.
+    ImportPlaintext { json: String },
+    /// Clear local vault data (password-change / recovery-contract step
+    /// 1, ADR-0001): delete vault.json + vault.json.bak and return to the
+    /// no-vault state. Works from any state — including locked and the
+    /// read-only error state (explicit manual recovery). Per-device
+    /// security records (clients.json, audit.log, shim.identity) are NOT
+    /// touched. Audited.
+    DestroyVault,
 }
 
 /// A tag as the management UI submits it: `id` absent = create a new
@@ -274,6 +295,11 @@ pub enum Response {
         stdout: String,
         stderr: String,
     },
+    /// `export-plaintext` succeeded: the whole vault as one
+    /// deliberately-unencrypted JSON document (ADR-0001). `exported_at`
+    /// (epoch ms) is what the extension persists for the export-age
+    /// reminder (spec story 37).
+    Exported { json: String, exported_at: u64 },
     /// The request was rejected or failed.
     Error { code: ErrorCode, message: String },
 }

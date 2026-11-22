@@ -99,6 +99,22 @@ impl VaultStore {
         self.vault_path().is_file()
     }
 
+    /// Clear local vault data (ADR-0001 恢复合同 step 1: the user holds a
+    /// plaintext export and starts over with a new master password).
+    /// Removes `vault.json` and `vault.json.bak`; missing files are fine.
+    /// Per-device security records (`clients.json`, `audit.log`,
+    /// `shim.identity`) are NOT touched.
+    pub fn destroy(&self) -> Result<()> {
+        for path in [self.vault_path(), self.dir.join(BAK_FILE)] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
     /// Read and parse the vault. Parse failure is a stall (iron rule 1):
     /// the error propagates and the file is left untouched.
     pub fn load(&self) -> Result<Vault> {
