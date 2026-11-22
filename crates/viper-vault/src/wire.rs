@@ -730,6 +730,28 @@ mod tests {
     }
 
     #[test]
+    fn export_import_ops_are_kebab_case() {
+        for (request, tag) in [
+            (Request::ExportPlaintext, "export-plaintext"),
+            (
+                Request::ImportPlaintext { json: "{}".into() },
+                "import-plaintext",
+            ),
+            (Request::DestroyVault, "destroy-vault"),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json["op"], tag);
+        }
+        let json = serde_json::to_value(Response::Exported {
+            json: "{}".into(),
+            exported_at: 42,
+        })
+        .unwrap();
+        assert_eq!(json["result"], "exported");
+        assert_eq!(json["exported_at"], 42);
+    }
+
+    #[test]
     fn hello_frame_is_dollar_peer_hello() {
         let json = serde_json::to_value(HandshakeFrame::PeerHello {
             pid: 42,
