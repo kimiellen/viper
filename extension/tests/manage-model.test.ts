@@ -33,6 +33,22 @@ function lastBookmarks(calls: Array<{ method: string; arg: unknown }>): ListBook
   return call.arg as ListBookmark[];
 }
 
+describe('unreachable core (background/native host down)', () => {
+  it('surfaces an error mode instead of spinning on the loading gate', async () => {
+    const { view, calls } = fakeView();
+    const failing = {
+      status: () => Promise.reject(new Error('receiving end does not exist')),
+    } as unknown as ViperClient;
+    const model = new ManageModel(failing, view);
+    await model.init();
+    expect(calls[0]).toEqual({ method: 'setMode', arg: 'loading' });
+    expect(calls.filter((c) => c.method === 'setMode').at(-1)?.arg).toBe('error');
+    expect(model.vaultState()).toBe('unreachable');
+    const err = calls.filter((c) => c.method === 'setError').at(-1);
+    expect(String(err?.arg)).toContain('cannot reach viper-core');
+  });
+});
+
 describe('matchesQuery (locked-state search, spec story 8)', () => {
   const bookmark: ListBookmark = {
     bookmark_id: 'id',

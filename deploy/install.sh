@@ -174,6 +174,12 @@ if [[ "$OS" = linux ]]; then
       systemctl --user enable --now viper-core.service \
         && SERVICES_LIVE=1 \
         || say "  warning: systemctl --user enable failed; start manually: systemctl --user enable --now viper-core"
+      # Re-running the installer must ALSO pick up the freshly built
+      # binaries: enable --now leaves an already-running unit untouched.
+      if [[ "$SERVICES_LIVE" = 1 ]]; then
+        systemctl --user restart viper-core.service \
+          || say "  warning: could not restart viper-core; run: systemctl --user restart viper-core"
+      fi
     else
       say "  warning: systemctl not found; enable manually: systemctl --user enable --now viper-core"
     fi

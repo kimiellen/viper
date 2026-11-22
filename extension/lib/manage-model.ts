@@ -75,7 +75,17 @@ export class ManageModel {
   /** First paint: probe the core, pick the mode, load metadata. */
   async init(): Promise<void> {
     this.view.setMode('loading');
-    const status = await this.client.status();
+    let status;
+    try {
+      status = await this.client.status();
+    } catch (error) {
+      // The relay/background is unreachable (SW restart, no native host,
+      // core down). Surface it instead of spinning on the loading gate.
+      this.state = 'unreachable';
+      this.view.setMode('error');
+      this.view.setError(`cannot reach viper-core: ${String(error)}`);
+      return;
+    }
     if (isError(status)) {
       if (status.code === 'pending') {
         this.state = 'pairing-pending';

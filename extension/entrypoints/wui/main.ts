@@ -2689,6 +2689,8 @@ const GATE_TEXT = {
 
 type GateMode = 'loading' | 'setup' | 'unlock' | 'pairing' | 'error';
 let gateMode: GateMode = 'loading';
+/** Loading-gate watchdog: a dead background/core must not spin forever. */
+let loadingTimer: ReturnType<typeof setTimeout> | null = null;
 
 function gateApplyLang(): void {
   applyStaticLang(lang, overlay);
@@ -2745,6 +2747,20 @@ async function gateSubmit(): Promise<void> {
 
 function showGate(mode: GateMode, errorText = ''): void {
   gateMode = mode;
+  if (loadingTimer !== null) {
+    clearTimeout(loadingTimer);
+    loadingTimer = null;
+  }
+  if (mode === 'loading') {
+    loadingTimer = setTimeout(() => {
+      if (gateMode === 'loading') {
+        showGate(
+          'error',
+          '连接 viper-core 超时。请确认 core 正在运行（systemctl --user status viper-core），然后重试；扩展刚更新后也需要重新加载。',
+        );
+      }
+    }, 12_000);
+  }
   overlay.dataset.mode = mode;
   const setup = mode === 'setup';
   const form = mode === 'setup' || mode === 'unlock';
