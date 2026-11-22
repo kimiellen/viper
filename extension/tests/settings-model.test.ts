@@ -126,3 +126,275 @@ describe('B-class wire shapes (mirrors of wire.rs)', () => {
     expect('password' in lastRequest(core)).toBe(false);
   });
 });
+
+// ── Settings / audit semantics ──────────────────────────────────────────
+
+describe('settings semantics (wave-1 get/set-settings)', () => {
+  it('get-settings is readable while locked; set-settings is a write', async () => {
+    const core = new MockCore({ paired: true, vault: { password: 'pw' } });
+    const client = new ViperClient(core.channel());
+    await client.unlock('pw');
+    await client.setSettings(30);
+    await client.lock();
+
+    // Readable while locked (plaintext metadata, §7.4).
+    expect(await client.getSettings()).toEqual({ result: 'settings', auto_archive_days: 30 });
+    // …but replacing them is a vault write: locked out.
+    expect(await client.setSettings(0)).toMatchObject({ result: 'error', code: 'locked' });
+    expect(await client.getSettings()).toEqual({ result: 'settings', auto_archive_days: 30 });
+  });
+});
+
+describe('read-audit semantics (spec stories 25–26)', () => {
+  it('serves the last `limit` entries, NEWEST FIRST, readable while locked', async () => {
+    const { core, client } = await unlockedHarness();
+    const created = await client.createBookmark({
+      title: 'mail',
+      remarks: '',
+      tags: [],
+      linkedInfos: [],
+      urls: [],
+    });
+    const bookmarkId = created.result === 'bookmark-created' ? created.bookmark_id : '';
+    await client.createRecord(bookmarkId, {
+      template: 'secret',
+      name: 'api-key',
+      content: 's3cret',
+    });
+    // Two audited reads (get + get-accounts), then lock: audit is a
+    // per-device security record, readable in any vault state.
+    await client.get(`${bookmarkId}/api-key`);
+    await client.createAccount(bookmarkId, 'alice', 'p@ss');
+    await client.getAccounts(bookmarkId);
+    await client.lock();
+
+    const res = await client.readAudit(50);
+    expect(res.result).toBe('audit');
+    if (res.result !== 'audit') return;
+    const refs = res.entries.map((e) => `${e.client} ${e.reference} ${e.result}`);
+    expect(refs).toEqual([
+      `shim ${bookmarkId}/alice ok`,
+      `shim ${bookmarkId}/api-key ok`,
+    ]);
+    // limit honored: only the newest entry comes back.
+    const one = await client.readAudit(1);
+    expect(one.result).toBe('audit');
+    if (one.result !== 'audit') return;
+    expect(one.entries).toHaveLength(1);
+    expect(one.entries[0]!.reference).toBe(`${bookmarkId}/alice`);
+  });
+});
+
+// ── Tag / linkedInfo management-table semantics ─────────────────────────
+
+describe('tag CRUD semantics (management table; delete strips references)', () => {
+  it('enforces global name uniqueness, rejects empty names, and strips references on delete', async () => {
+    const { client } = await unlockedHarness();
+
+    // Empty name → invalid-request (no id assigned).
+    expect(await client.createTag('', 'blue')).toMatchObject({
+      result: 'error',
+      code: 'invalid-request',
+    });
+
+    const work = await client.createTag('work', 'blue');
+    const workId = work.result === 'tag-created' ? work.id : '';
+    // Global name uniqueness on create.
+    expect(await client.createTag('work', 'red')).toMatchObject({
+      result: 'error',
+      code: 'duplicate',
+    });
+
+    // Two bookmarks referencing the tag (via update-bookmark upsert with id).
+    const mk = async (title: string) => {
+      const res = await client.createBookmark({
+        title,
+        remarks: '',
+        tags: [{ id: workId, name: 'work', color: 'blue' }],
+        linkedInfos: [],
+        urls: [],
+      });
+      return res.result === 'bookmark-created' ? res.bookmark_id : '';
+    };
+    const b1 = await mk('one');
+    const b2 = await mk('two');
+
+    // Rename + recolor: uniqueness excludes the tag itself.
+    expect(await client.updateTag(workId, 'work', 'mauve')).toEqual({ result: 'ok' });
+    expect(await client.createTag('work', 'red')).toMatchObject({
+      result: 'error',
+      code: 'duplicate',
+    });
+    expect(await client.updateTag('no-such', 'x', 'red')).toMatchObject({
+      result: 'error',
+      code: 'not-found',
+    });
+    // The rename propagates to referencing bookmarks.
+    let list = await client.list();
+    if (list.result !== 'list') throw new Error('list failed');
+    expect(list.bookmarks.find((b) => b.bookmark_id === b1)?.tags).toEqual([
+      { id: workId, name: 'work', color: 'mauve' },
+    ]);
+
+    // Delete STRIPS the references from every bookmark (wave-1 choice).
+    expect(await client.deleteTag(workId)).toEqual({ result: 'ok' });
+    expect(await client.deleteTag(workId)).toMatchObject({ result: 'error', code: 'not-found' });
+    list = await client.list();
+    if (list.result !== 'list') throw new Error('list failed');
+    for (const id of [b1, b2]) {
+      expect(list.bookmarks.find((b) => b.bookmark_id === id)?.tags).toEqual([]);
+    }
+  });
+
+  it('rejects all tag writes while locked', async () => {
+    const core = new MockCore({ paired: true, vault: { password: 'pw' } });
+    const client = new ViperClient(core.channel());
+    await client.unlock('pw');
+    const created = await client.createTag('work', 'blue');
+    const id = created.result === 'tag-created' ? created.id : '';
+    await client.lock();
+    expect(await client.createTag('play', 'red')).toMatchObject({ result: 'error', code: 'locked' });
+    expect(await client.updateTag(id, 'w', 'red')).toMatchObject({ result: 'error', code: 'locked' });
+    expect(await client.deleteTag(id)).toMatchObject({ result: 'error', code: 'locked' });
+  });
+});
+
+describe('linked-info CRUD semantics', () => {
+  it('uniqueness, update propagation, delete strips references', async () => {
+    const { client } = await unlockedHarness();
+    const created = await client.createLinkedInfo('backup', 'b@example.com');
+    const id = created.result === 'linked-info-created' ? created.id : '';
+    expect(await client.createLinkedInfo('backup', 'x')).toMatchObject({
+      result: 'error',
+      code: 'duplicate',
+    });
+
+    const bm = await client.createBookmark({
+      title: 'mail',
+      remarks: '',
+      tags: [],
+      linkedInfos: [{ id, name: 'backup', value: 'b@example.com' }],
+      urls: [],
+    });
+    const bookmarkId = bm.result === 'bookmark-created' ? bm.bookmark_id : '';
+
+    expect(await client.updateLinkedInfo(id, 'recovery', 'r@example.com')).toEqual({
+      result: 'ok',
+    });
+    let list = await client.list();
+    if (list.result !== 'list') throw new Error('list failed');
+    expect(list.bookmarks[0]?.linked_infos).toEqual([
+      { id, name: 'recovery', value: 'r@example.com' },
+    ]);
+
+    expect(await client.deleteLinkedInfo(id)).toEqual({ result: 'ok' });
+    expect(await client.deleteLinkedInfo(id)).toMatchObject({
+      result: 'error',
+      code: 'not-found',
+    });
+    list = await client.list();
+    if (list.result !== 'list') throw new Error('list failed');
+    expect(list.bookmarks.find((b) => b.bookmark_id === bookmarkId)?.linked_infos).toEqual([]);
+  });
+
+  it('rejects linked-info writes while locked', async () => {
+    const core = new MockCore({ paired: true, vault: { password: 'pw' } });
+    const client = new ViperClient(core.channel());
+    await client.unlock('pw');
+    await client.lock();
+    expect(await client.createLinkedInfo('n', 'v')).toMatchObject({
+      result: 'error',
+      code: 'locked',
+    });
+    expect(await client.updateLinkedInfo('i', 'n', 'v')).toMatchObject({
+      result: 'error',
+      code: 'locked',
+    });
+    expect(await client.deleteLinkedInfo('i')).toMatchObject({ result: 'error', code: 'locked' });
+  });
+});
+
+// ── Account CRUD semantics (bookmark edit flow) ─────────────────────────
+
+describe('account CRUD semantics (username is the per-bookmark handle)', () => {
+  it('create / update-password / delete roundtrip via get-accounts', async () => {
+    const { client } = await unlockedHarness();
+    const bm = await client.createBookmark({
+      title: 'mail',
+      remarks: '',
+      tags: [],
+      linkedInfos: [],
+      urls: [],
+    });
+    const bookmarkId = bm.result === 'bookmark-created' ? bm.bookmark_id : '';
+
+    // Empty fields rejected.
+    expect(await client.createAccount(bookmarkId, '', 'p')).toMatchObject({
+      result: 'error',
+      code: 'invalid-request',
+    });
+    expect(await client.createAccount(bookmarkId, 'alice', '')).toMatchObject({
+      result: 'error',
+      code: 'invalid-request',
+    });
+
+    // Create → the username lists; the password serves via get-accounts.
+    expect(await client.createAccount(bookmarkId, 'alice', 'p@ss')).toEqual({ result: 'ok' });
+    // Manual path rejects duplicates (unlike save-login's in-place update).
+    expect(await client.createAccount(bookmarkId, 'alice', 'other')).toMatchObject({
+      result: 'error',
+      code: 'duplicate',
+    });
+
+    // Update the password (re-encrypted core-side), verified by get-accounts.
+    expect(await client.updateAccount(bookmarkId, 'alice', 'n3w')).toEqual({ result: 'ok' });
+    const accounts = await client.getAccounts(bookmarkId);
+    expect(accounts).toEqual({
+      result: 'accounts',
+      bookmark_id: bookmarkId,
+      accounts: [{ username: 'alice', password: 'n3w' }],
+    });
+
+    // Unknown usernames are not-found on update/delete.
+    expect(await client.updateAccount(bookmarkId, 'bob', 'x')).toMatchObject({
+      result: 'error',
+      code: 'not-found',
+    });
+    expect(await client.deleteAccount(bookmarkId, 'bob')).toMatchObject({
+      result: 'error',
+      code: 'not-found',
+    });
+
+    // Delete → gone from the list projection and get-accounts.
+    expect(await client.deleteAccount(bookmarkId, 'alice')).toEqual({ result: 'ok' });
+    const after = await client.getAccounts(bookmarkId);
+    expect(after).toEqual({ result: 'accounts', bookmark_id: bookmarkId, accounts: [] });
+  });
+
+  it('rejects account writes while locked', async () => {
+    const core = new MockCore({ paired: true, vault: { password: 'pw' } });
+    const client = new ViperClient(core.channel());
+    await client.unlock('pw');
+    const bm = await client.createBookmark({
+      title: 'mail',
+      remarks: '',
+      tags: [],
+      linkedInfos: [],
+      urls: [],
+    });
+    const bookmarkId = bm.result === 'bookmark-created' ? bm.bookmark_id : '';
+    await client.lock();
+    expect(await client.createAccount(bookmarkId, 'a', 'p')).toMatchObject({
+      result: 'error',
+      code: 'locked',
+    });
+    expect(await client.updateAccount(bookmarkId, 'a', 'p')).toMatchObject({
+      result: 'error',
+      code: 'locked',
+    });
+    expect(await client.deleteAccount(bookmarkId, 'a')).toMatchObject({
+      result: 'error',
+      code: 'locked',
+    });
+  });
+});
