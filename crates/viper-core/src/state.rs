@@ -6,12 +6,12 @@
 use viper_vault::crypto::{decrypt_field, encrypt_field, KdfParams, VaultKey};
 use viper_vault::disk::VaultStore;
 use viper_vault::model::{
-    Bookmark, BookmarkStatus, ExposureMode, LinkedInfo, SocketExposure, Tag, UrlRule, Vault,
-    VaultRecord,
+    Account, Bookmark, BookmarkStatus, ExposureMode, LinkedInfo, MatchRule, SocketExposure, Tag,
+    UrlRule, Vault, VaultRecord,
 };
 use viper_vault::wire::{
-    EntryRef, ErrorCode, ListBookmark, ListRecord, LinkedInfoInput, RecordInput, RecordTemplate,
-    Request, Response, TagInput, VaultState,
+    AccountCredentials, EntryRef, ErrorCode, ListBookmark, ListRecord, LinkedInfoInput,
+    RecordInput, RecordTemplate, Request, Response, TagInput, VaultState,
 };
 use zeroize::Zeroizing;
 
@@ -358,6 +358,42 @@ impl Core {
                 let (initialized, remote) = git::status(self.store.dir());
                 Response::GitStatus { initialized, remote }
             }
+            // Autofill (ticket 08): a secret read — audited per account,
+            // like `get`.
+            Request::GetAccounts { bookmark_id } => {
+                let response = self.get_accounts(bookmark_id);
+                match &response {
+                    Response::Accounts { accounts, .. } => {
+                        for account in accounts {
+                            let reference = format!("{bookmark_id}/{}", account.username);
+                            self.audit(client, &reference, "ok");
+                        }
+                    }
+                    Response::Error { code, .. } => {
+                        let reference = format!("{bookmark_id}/accounts");
+                        self.audit(client, &reference, code.as_str());
+                    }
+                    _ => {}
+                }
+                response
+            }
+            // Save interception (spec stories 13, 17): the automatic path —
+            // clashing titles are deduped, capture never blocks on naming.
+            Request::SaveLogin {
+                bookmark_id,
+                title,
+                url,
+                match_,
+                username,
+                password,
+            } => self.save_login(
+                bookmark_id.as_deref(),
+                title.as_deref(),
+                url,
+                *match_,
+                username,
+                password,
+            ),
             Request::ApproveClient { .. } | Request::RevokeClient { .. } => {
                 unreachable!("handled above")
             }
@@ -1083,6 +1119,168 @@ impl Core {
         Response::Secret {
             reference: entry.to_string(),
             content,
+        }
+    }
+
+    /// Autofill fetch (spec story 17; ticket 08): decrypt a bookmark's
+    /// login accounts. A secret read — unlocked vault only; the dispatch
+    /// site audits every served account (spec story 25).
+    fn get_accounts(&self, bookmark_id: &str) -> Response {
+        let unlocked = match &self.runtime {
+            Runtime::Unlocked(u) => u,
+            Runtime::Locked(_) => {
+                // The extension turns this code into unlock guidance.
+                return error(
+                    ErrorCode::Locked,
+                    format!("vault is locked; cannot fetch accounts for {bookmark_id}"),
+                );
+            }
+            Runtime::NoVault => {
+                return error(ErrorCode::NoVault, "no vault exists; create one first")
+            }
+            Runtime::Corrupt(m) => {
+                return error(
+                    ErrorCode::Corrupt,
+                    format!("vault is in the read-only error state: {m}"),
+                )
+            }
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        let mut accounts = Vec::with_capacity(bookmark.accounts.len());
+        for account in &bookmark.accounts {
+            let password = match decrypt_field(&unlocked.key, &account.password) {
+                Ok(plain) => String::from_utf8_lossy(&plain).into_owned(),
+                Err(e) => return error(ErrorCode::Internal, e.to_string()),
+            };
+            accounts.push(AccountCredentials {
+                username: account.username.clone(),
+                password,
+            });
+        }
+        Response::Accounts {
+            bookmark_id: bookmark_id.to_string(),
+            accounts,
+        }
+    }
+
+    /// Save interception (spec stories 13, 17; ticket 08): the automatic
+    /// write path. With `bookmark_id`, attach the submitted login to that
+    /// bookmark — a repeated username updates its password in place
+    /// (`updated`); a new username appends an account. Without it, create
+    /// a new bookmark titled `title`, deduping a clashing title with a
+    /// numeric suffix (story 13: capture never blocks on naming), carrying
+    /// the submitted URL rule so the next visit autofills. Writes require
+    /// an unlocked vault.
+    fn save_login(
+        &mut self,
+        bookmark_id: Option<&str>,
+        title: Option<&str>,
+        url: &str,
+        match_: MatchRule,
+        username: &str,
+        password: &str,
+    ) -> Response {
+        if username.is_empty() || password.is_empty() {
+            return error(
+                ErrorCode::InvalidRequest,
+                "username and password must be non-empty",
+            );
+        }
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let now = now_ms();
+        let envelope = match encrypt_field(&unlocked.key, password.as_bytes()) {
+            Ok(e) => e,
+            Err(e) => return error(ErrorCode::Internal, e.to_string()),
+        };
+        let vault = &mut unlocked.vault;
+        match bookmark_id {
+            Some(id) => {
+                let Some(bookmark) = vault.bookmarks.iter_mut().find(|b| b.id == id) else {
+                    return error(
+                        ErrorCode::NotFound,
+                        format!("no bookmark with id {id:?}"),
+                    );
+                };
+                let updated = match bookmark
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.username == username)
+                {
+                    Some(account) => {
+                        account.password = envelope;
+                        true
+                    }
+                    None => {
+                        bookmark.accounts.push(Account {
+                            username: username.to_string(),
+                            password: envelope,
+                        });
+                        false
+                    }
+                };
+                bookmark.updated_at = now;
+                let title = bookmark.title.clone();
+                match self.write_through() {
+                    Some(response) => response,
+                    None => Response::LoginSaved {
+                        bookmark_id: id.to_string(),
+                        title,
+                        username: username.to_string(),
+                        updated,
+                    },
+                }
+            }
+            None => {
+                let Some(title) = title else {
+                    return error(
+                        ErrorCode::InvalidRequest,
+                        "title is required when save-login creates a bookmark",
+                    );
+                };
+                if title.is_empty() {
+                    return error(ErrorCode::InvalidRequest, "bookmark title must be non-empty");
+                }
+                // Story 13: the automatic path dedups, never blocks.
+                let mut used: std::collections::HashSet<String> =
+                    vault.bookmarks.iter().map(|b| b.title.clone()).collect();
+                let title = viper_vault::model::dedup(title, &mut used);
+                let mut bookmark =
+                    Bookmark::new(viper_vault::model::new_uuid(), title.clone(), now);
+                bookmark.urls.push(UrlRule {
+                    url: url.to_string(),
+                    match_,
+                });
+                bookmark.accounts.push(Account {
+                    username: username.to_string(),
+                    password: envelope,
+                });
+                let bookmark_id = bookmark.id.clone();
+                if let Err(e) = vault.add_bookmark(bookmark) {
+                    return error(ErrorCode::Duplicate, e.to_string());
+                }
+                match self.write_through() {
+                    Some(response) => response,
+                    None => Response::LoginSaved {
+                        bookmark_id,
+                        title,
+                        username: username.to_string(),
+                        updated: false,
+                    },
+                }
+            }
         }
     }
 }
@@ -2842,5 +3040,291 @@ mod tests {
             get(&mut core, &fp, &reference),
             Response::Secret { content, .. } if content == "secret-value"
         ));
+    }
+
+    // ── Autofill & save interception (spec stories 13, 17; ticket 08) ────
+
+    /// Shorthand for a save-login request through the automatic path.
+    fn save_login(
+        core: &mut Core,
+        fp: &str,
+        bookmark_id: Option<&str>,
+        title: Option<&str>,
+        username: &str,
+        password: &str,
+    ) -> Response {
+        core.handle(
+            &Request::SaveLogin {
+                bookmark_id: bookmark_id.map(str::to_string),
+                title: title.map(str::to_string),
+                url: "https://mail.example.com/login".into(),
+                match_: MatchRule::Host,
+                username: username.into(),
+                password: password.into(),
+            },
+            fp,
+        )
+    }
+
+    fn get_accounts(core: &mut Core, fp: &str, bookmark_id: &str) -> Response {
+        core.handle(
+            &Request::GetAccounts {
+                bookmark_id: bookmark_id.into(),
+            },
+            fp,
+        )
+    }
+
+    #[test]
+    fn save_login_creates_a_bookmark_and_dedups_clashing_titles() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+
+        // First capture: a new bookmark with the submitted URL rule.
+        let Response::LoginSaved {
+            bookmark_id,
+            title,
+            username,
+            updated,
+        } = save_login(&mut core, &fp, None, Some("mail.example.com"), "alice", "p@ss1")
+        else {
+            panic!("save-login failed")
+        };
+        assert_eq!(title, "mail.example.com");
+        assert_eq!(username, "alice");
+        assert!(!updated, "first capture appends a new account");
+
+        // Spec story 13: a clashing title on the automatic path is deduped
+        // with a numeric suffix — capture never blocks on naming.
+        let Response::LoginSaved {
+            bookmark_id: second_id,
+            title: second_title,
+            updated: second_updated,
+            ..
+        } = save_login(&mut core, &fp, None, Some("mail.example.com"), "bob", "p@ss2")
+        else {
+            panic!("save-login failed")
+        };
+        assert_eq!(second_title, "mail.example.com (2)");
+        assert_ne!(bookmark_id, second_id);
+        assert!(!second_updated);
+
+        // The deduped bookmark carries the URL rule for future autofills.
+        let Response::List { bookmarks } = core.handle(&Request::List, &fp) else {
+            panic!("list failed")
+        };
+        let second = bookmarks
+            .iter()
+            .find(|b| b.bookmark_id == second_id)
+            .expect("second bookmark listed");
+        assert_eq!(second.urls.len(), 1);
+        assert_eq!(second.urls[0].match_, MatchRule::Host);
+        assert_eq!(second.accounts, vec!["bob".to_string()]);
+
+        // Autofill fetch: decrypted credentials come back over the channel.
+        assert_eq!(
+            get_accounts(&mut core, &fp, &bookmark_id),
+            Response::Accounts {
+                bookmark_id: bookmark_id.clone(),
+                accounts: vec![AccountCredentials {
+                    username: "alice".into(),
+                    password: "p@ss1".into(),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn save_login_attaches_to_a_bookmark_and_updates_a_known_username() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::LoginSaved { bookmark_id, .. } =
+            save_login(&mut core, &fp, None, Some("mail.example.com"), "alice", "old")
+        else {
+            panic!("save-login failed")
+        };
+
+        // Same username again (a password change on the site): the account
+        // is updated in place, not duplicated.
+        let Response::LoginSaved { updated, .. } =
+            save_login(&mut core, &fp, Some(&bookmark_id), None, "alice", "new")
+        else {
+            panic!("save-login failed")
+        };
+        assert!(updated);
+        // A second username on the same site appends a second account.
+        let Response::LoginSaved { updated, .. } =
+            save_login(&mut core, &fp, Some(&bookmark_id), None, "bob", "bob-pw")
+        else {
+            panic!("save-login failed")
+        };
+        assert!(!updated);
+
+        assert_eq!(
+            get_accounts(&mut core, &fp, &bookmark_id),
+            Response::Accounts {
+                bookmark_id: bookmark_id.clone(),
+                accounts: vec![
+                    AccountCredentials {
+                        username: "alice".into(),
+                        password: "new".into(),
+                    },
+                    AccountCredentials {
+                        username: "bob".into(),
+                        password: "bob-pw".into(),
+                    },
+                ],
+            }
+        );
+
+        // An unknown bookmark id is a clear rejection, never a silent create.
+        assert!(matches!(
+            save_login(&mut core, &fp, Some("00000000-0000-4000-8000-000000000000"), None, "x", "y"),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn save_login_and_get_accounts_require_an_unlocked_vault() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::LoginSaved { bookmark_id, .. } =
+            save_login(&mut core, &fp, None, Some("mail.example.com"), "alice", "pw1")
+        else {
+            panic!("save-login failed")
+        };
+        core.handle(&Request::Lock, &fp);
+
+        // Save interception only writes while unlocked (ticket 08).
+        assert!(matches!(
+            save_login(&mut core, &fp, None, Some("other.example.com"), "bob", "pw2"),
+            Response::Error {
+                code: ErrorCode::Locked,
+                ..
+            }
+        ));
+        // Autofill cannot fetch credentials while locked either; the
+        // extension turns this code into unlock guidance.
+        assert!(matches!(
+            get_accounts(&mut core, &fp, &bookmark_id),
+            Response::Error {
+                code: ErrorCode::Locked,
+                ..
+            }
+        ));
+        // …but the plaintext metadata driving the URL match stays readable.
+        assert!(matches!(
+            core.handle(&Request::List, &fp),
+            Response::List { .. }
+        ));
+    }
+
+    #[test]
+    fn autofill_reads_are_audited_per_account() {
+        let (mut core, dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::LoginSaved { bookmark_id, .. } =
+            save_login(&mut core, &fp, None, Some("mail.example.com"), "alice", "pw1")
+        else {
+            panic!("save-login failed")
+        };
+        save_login(&mut core, &fp, Some(&bookmark_id), None, "bob", "pw2");
+        get_accounts(&mut core, &fp, &bookmark_id);
+        get_accounts(&mut core, &fp, "00000000-0000-4000-8000-000000000000");
+
+        let text = std::fs::read_to_string(dir.path().join(AUDIT_FILE)).unwrap();
+        let entries: Vec<AuditEntry> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // One entry per served account, then one for the not-found fetch.
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].reference, format!("{bookmark_id}/alice"));
+        assert_eq!(entries[0].result, "ok");
+        assert_eq!(entries[1].reference, format!("{bookmark_id}/bob"));
+        assert_eq!(entries[1].result, "ok");
+        assert_eq!(entries[2].result, "not-found");
+    }
+
+    #[test]
+    fn save_login_validates_non_empty_fields() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        // Empty credentials are rejected.
+        assert!(matches!(
+            save_login(&mut core, &fp, None, Some("t"), "", "pw"),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        assert!(matches!(
+            save_login(&mut core, &fp, None, Some("t"), "alice", ""),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        // Creating a bookmark without a title is rejected.
+        assert!(matches!(
+            save_login(&mut core, &fp, None, None, "alice", "pw"),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn get_exposed_clients_cannot_use_the_autofill_ops() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        // Register + approve a plain cli client: capability `get-exposed`
+        // (ADR-0003 — anything but the shim's dedicated identity).
+        let cli = Identity::generate();
+        let cli_fp = cli.fingerprint();
+        core.register_client(&cli_fp, "some cli");
+        assert_eq!(
+            core.handle(&Request::ApproveClient {
+                fingerprint: cli_fp.clone(),
+            }, &fp),
+            Response::Ok
+        );
+        for request in [
+            Request::GetAccounts {
+                bookmark_id: "x".into(),
+            },
+            Request::SaveLogin {
+                bookmark_id: None,
+                title: Some("t".into()),
+                url: "https://t".into(),
+                match_: MatchRule::Host,
+                username: "u".into(),
+                password: "p".into(),
+            },
+        ] {
+            assert!(matches!(
+                core.handle(&request, &cli_fp),
+                Response::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            ));
+        }
     }
 }
