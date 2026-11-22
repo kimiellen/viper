@@ -795,14 +795,19 @@ export class MockCore {
       case 'delete-tag': {
         const blocked = this.lockedOrNoVault();
         if (blocked) return blocked;
+        const referenced = this.bookmarks.filter((b) => b.tags.some((t) => t.id === request.id)).length;
+        if (referenced > 0) {
+          return {
+            result: 'error',
+            code: 'invalid-request',
+            message: `tag is referenced by ${referenced} bookmark(s); remove it from those bookmarks first`,
+          };
+        }
         const before = this.globalTagTable.length;
         this.globalTagTable = this.globalTagTable.filter((t) => t.id !== request.id);
         if (this.globalTagTable.length === before) {
           return { result: 'error', code: 'not-found', message: `no tag with id ${request.id}` };
         }
-        // Strip the references from every bookmark (documented wave-1
-        // choice; vipper instead rejects deleting a referenced tag).
-        for (const b of this.bookmarks) b.tags = b.tags.filter((t) => t.id !== request.id);
         return { result: 'ok' };
       }
       case 'create-linked-info': {
@@ -811,8 +816,8 @@ export class MockCore {
         if (!request.name) {
           return { result: 'error', code: 'invalid-request', message: 'linkedInfo name must be non-empty' };
         }
-        if (this.globalLinkTable.some((l) => l.name === request.name)) {
-          return { result: 'error', code: 'duplicate', message: `linkedInfo "${request.name}" already exists` };
+        if (this.globalLinkTable.some((l) => l.name === request.name || l.value === request.value)) {
+          return { result: 'error', code: 'duplicate', message: 'linkedInfo name or value already exists' };
         }
         const id = `li-${this.nextTagId++}`;
         this.globalLinkTable.push({ id, name: request.name, value: request.value });
@@ -824,8 +829,12 @@ export class MockCore {
         if (!request.name) {
           return { result: 'error', code: 'invalid-request', message: 'linkedInfo name must be non-empty' };
         }
-        if (this.globalLinkTable.some((l) => l.name === request.name && l.id !== request.id)) {
-          return { result: 'error', code: 'duplicate', message: `linkedInfo "${request.name}" already exists` };
+        if (
+          this.globalLinkTable.some(
+            (l) => l.id !== request.id && (l.name === request.name || l.value === request.value),
+          )
+        ) {
+          return { result: 'error', code: 'duplicate', message: 'linkedInfo name or value already exists' };
         }
         const info = this.globalLinkTable.find((l) => l.id === request.id);
         if (!info) {
@@ -846,13 +855,20 @@ export class MockCore {
       case 'delete-linked-info': {
         const blocked = this.lockedOrNoVault();
         if (blocked) return blocked;
+        const referenced = this.bookmarks.filter((b) =>
+          b.linked_infos.some((l) => l.id === request.id),
+        ).length;
+        if (referenced > 0) {
+          return {
+            result: 'error',
+            code: 'invalid-request',
+            message: `linkedInfo is referenced by ${referenced} bookmark(s); remove it from those bookmarks first`,
+          };
+        }
         const before = this.globalLinkTable.length;
         this.globalLinkTable = this.globalLinkTable.filter((l) => l.id !== request.id);
         if (this.globalLinkTable.length === before) {
           return { result: 'error', code: 'not-found', message: `no linkedInfo with id ${request.id}` };
-        }
-        for (const b of this.bookmarks) {
-          b.linked_infos = b.linked_infos.filter((l) => l.id !== request.id);
         }
         return { result: 'ok' };
       }

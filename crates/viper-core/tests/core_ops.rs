@@ -446,10 +446,9 @@ fn read_audit_returns_rolled_entries_newest_first() {
     ));
 }
 
-/// Tag / linkedInfo CRUD over the wire: global name uniqueness, and
-/// deleting a tag removes its references from bookmarks (the documented
-/// wave-1 choice — vipper REJECTS deleting a referenced tag; viper
-/// follows the extension's tab-management flows and strips references).
+/// Tag / linkedInfo CRUD over the wire: global uniqueness, and deleting
+/// a tag/linkedInfo that bookmarks still reference is REJECTED
+/// (vipper `assertNotReferenced` semantics — user decision).
 #[test]
 fn tag_and_linked_info_crud_over_the_wire() {
     let core = CoreHandle::spawn();
@@ -479,7 +478,7 @@ fn tag_and_linked_info_crud_over_the_wire() {
         }
     ));
 
-    // Reference it from a bookmark, then delete: references are stripped.
+    // Reference it from a bookmark; delete is then rejected.
     let bid = create_bookmark(&core, &shim, "mail");
     assert_eq!(
         core.call(
@@ -500,6 +499,38 @@ fn tag_and_linked_info_crud_over_the_wire() {
         Response::Ok
     );
     assert_eq!(list(&core, &shim)[0].tags.len(), 1);
+    assert!(matches!(
+        core.call(
+            &shim,
+            &Request::DeleteTag {
+                id: tag_id.clone()
+            }
+        ),
+        Response::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert_eq!(
+        list(&core, &shim)[0].tags.len(),
+        1,
+        "rejected delete keeps the reference"
+    );
+    // Unbind, then the delete succeeds.
+    assert_eq!(
+        core.call(
+            &shim,
+            &Request::UpdateBookmark {
+                bookmark_id: bid.clone(),
+                title: "mail".into(),
+                remarks: String::new(),
+                tags: vec![],
+                linked_infos: vec![],
+                urls: vec![],
+            },
+        ),
+        Response::Ok
+    );
     assert_eq!(
         core.call(
             &shim,
@@ -509,11 +540,7 @@ fn tag_and_linked_info_crud_over_the_wire() {
         ),
         Response::Ok
     );
-    let b = list(&core, &shim);
-    assert!(
-        b[0].tags.is_empty(),
-        "deleting a tag removes bookmark references"
-    );
+    assert!(list(&core, &shim)[0].tags.is_empty());
     // Recreate + update (rename) keeps uniqueness excluding itself.
     let Response::TagCreated { id: tag2 } = core.call(
         &shim,
@@ -536,7 +563,7 @@ fn tag_and_linked_info_crud_over_the_wire() {
         Response::Ok
     );
 
-    // Linked infos: same shape. Delete strips bookmark references.
+    // Linked infos: same shape; delete of a referenced entry is rejected.
     let Response::LinkedInfoCreated { id: li_id } = core.call(
         &shim,
         &Request::CreateLinkedInfo {
@@ -577,14 +604,32 @@ fn tag_and_linked_info_crud_over_the_wire() {
         ),
         Response::Ok
     );
+    assert!(matches!(
+        core.call(&shim, &Request::DeleteLinkedInfo { id: li_id.clone() }),
+        Response::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert_eq!(
+        core.call(
+            &shim,
+            &Request::UpdateBookmark {
+                bookmark_id: bid.clone(),
+                title: "mail".into(),
+                remarks: String::new(),
+                tags: vec![],
+                linked_infos: vec![],
+                urls: vec![],
+            },
+        ),
+        Response::Ok
+    );
     assert_eq!(
         core.call(&shim, &Request::DeleteLinkedInfo { id: li_id }),
         Response::Ok
     );
-    assert!(
-        list(&core, &shim)[0].linked_infos.is_empty(),
-        "deleting a linkedInfo removes bookmark references"
-    );
+    assert!(list(&core, &shim)[0].linked_infos.is_empty());
 
     // Unknown ids are not-found.
     assert!(matches!(

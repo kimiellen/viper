@@ -269,7 +269,9 @@ tbody tr.row-selected {
 .rlist-row:hover { background: var(--bg-subtle); }
 .rlist-main { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .rlist-main .sub { color: var(--fg-muted); font-size: var(--text-sm); }
-.rlist-actions { display: flex; gap: var(--space-1); flex-shrink: 0; }
+.rlist-actions { display: flex; gap: var(--space-1); flex-shrink: 0; align-items: center; }
+/* Referenced tag/linkedInfo: delete is disabled; this hint explains why. */
+.row-hint { font-size: 11px; color: var(--muted); margin-right: 6px; white-space: nowrap; }
 .rlist-row.rlist-edit { flex-wrap: wrap; }
 .gen-row { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .gen-row .input { flex: 1; min-width: 0; padding: var(--space-1) var(--space-2); }

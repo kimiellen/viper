@@ -1271,27 +1271,33 @@ impl Core {
         }
     }
 
-    /// Delete a tag, STRIPPING its id from every bookmark's tag list.
-    ///
-    /// Documented wave-1 choice: vipper's `deleteTag` REJECTS deleting a
-    /// referenced tag (`assertNotReferenced`). viper instead removes the
-    /// references: tags are freely editable classification metadata, and
-    /// a dangling id would silently resolve to nothing in `list` anyway —
-    /// stripping makes the outcome explicit and matches the manage UI's
-    /// delete affordance.
+    /// Delete a tag. REJECTED while any bookmark still references it
+    /// (vipper's `assertNotReferenced` semantics): silently stripping the
+    /// id from bookmarks would destroy classification the user never asked
+    /// to lose. The manage UI disables the affordance and shows the
+    /// referencing count, so this error is a defensive backstop.
     fn delete_tag(&mut self, id: &str) -> Response {
         {
             let unlocked = match self.unlocked_mut() {
                 Ok(u) => u,
                 Err(response) => return response,
             };
+            let referenced = unlocked
+                .vault
+                .bookmarks
+                .iter()
+                .filter(|b| b.tags.iter().any(|t| t == id))
+                .count();
+            if referenced > 0 {
+                return error(
+                    ErrorCode::InvalidRequest,
+                    format!("tag is referenced by {referenced} bookmark(s); remove it from those bookmarks first"),
+                );
+            }
             let before = unlocked.vault.tags.len();
             unlocked.vault.tags.retain(|t| t.id != id);
             if unlocked.vault.tags.len() == before {
                 return error(ErrorCode::NotFound, format!("no tag with id {id:?}"));
-            }
-            for bookmark in &mut unlocked.vault.bookmarks {
-                bookmark.tags.retain(|t| t != id);
             }
         }
         match self.write_through() {
@@ -1312,10 +1318,15 @@ impl Core {
                 Ok(u) => u,
                 Err(response) => return response,
             };
-            if unlocked.vault.linked_infos.iter().any(|l| l.name == name) {
+            if unlocked
+                .vault
+                .linked_infos
+                .iter()
+                .any(|l| l.name == name || l.value == value)
+            {
                 return error(
                     ErrorCode::Duplicate,
-                    format!("linkedInfo {name:?} already exists"),
+                    format!("linkedInfo name or value already exists ({name:?}, {value:?})"),
                 );
             }
             unlocked.vault.linked_infos.push(LinkedInfo {
@@ -1345,11 +1356,11 @@ impl Core {
                 .vault
                 .linked_infos
                 .iter()
-                .any(|l| l.name == name && l.id != id)
+                .any(|l| l.id != id && (l.name == name || l.value == value))
             {
                 return error(
                     ErrorCode::Duplicate,
-                    format!("linkedInfo {name:?} already exists"),
+                    format!("linkedInfo name or value already exists ({name:?}, {value:?})"),
                 );
             }
             let Some(info) = unlocked.vault.linked_infos.iter_mut().find(|l| l.id == id) else {
@@ -1364,21 +1375,30 @@ impl Core {
         }
     }
 
-    /// Delete a linked info, stripping its id from every bookmark (same
-    /// choice as [`Self::delete_tag`]).
+    /// Delete a linked info. REJECTED while any bookmark still references
+    /// it (same semantics as [`Self::delete_tag`]).
     fn delete_linked_info(&mut self, id: &str) -> Response {
         {
             let unlocked = match self.unlocked_mut() {
                 Ok(u) => u,
                 Err(response) => return response,
             };
+            let referenced = unlocked
+                .vault
+                .bookmarks
+                .iter()
+                .filter(|b| b.linked_infos.iter().any(|l| l == id))
+                .count();
+            if referenced > 0 {
+                return error(
+                    ErrorCode::InvalidRequest,
+                    format!("linkedInfo is referenced by {referenced} bookmark(s); remove it from those bookmarks first"),
+                );
+            }
             let before = unlocked.vault.linked_infos.len();
             unlocked.vault.linked_infos.retain(|l| l.id != id);
             if unlocked.vault.linked_infos.len() == before {
                 return error(ErrorCode::NotFound, format!("no linkedInfo with id {id:?}"));
-            }
-            for bookmark in &mut unlocked.vault.bookmarks {
-                bookmark.linked_infos.retain(|l| l != id);
             }
         }
         match self.write_through() {
@@ -5318,12 +5338,10 @@ mod tests {
     // ── Tag / linkedInfo CRUD (wave-1) ───────────────────────────────────
 
     /// Tag CRUD: global name uniqueness on create and rename (excluding
-    /// self), and deleting a tag STRIPS its references from bookmarks —
-    /// the documented wave-1 choice (vipper rejects deleting a referenced
-    /// tag; viper strips references, matching how the manage UI treats
-    /// tags as freely editable metadata).
+    /// self); deleting a tag that bookmarks still reference is REJECTED
+    /// (vipper `assertNotReferenced` semantics — user decision).
     #[test]
-    fn tag_crud_with_reference_stripping() {
+    fn tag_crud_rejects_referenced_delete() {
         let (mut core, _dir, fp) = core_with_full_client();
         core.handle(&Request::Create {
             master_password: "pw".into(),
@@ -5392,15 +5410,37 @@ mod tests {
         );
         assert_eq!(list_bookmarks(&mut core, &fp)[0].tags.len(), 1);
 
-        // Delete strips the reference and removes the global entry.
+        // Delete is rejected while referenced; the global entry and the
+        // bookmark reference both survive.
+        assert!(matches!(
+            core.handle(&Request::DeleteTag { id: tag_id.clone() }, &fp),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        assert_eq!(list_bookmarks(&mut core, &fp)[0].tags.len(), 1);
+
+        // Unbind the reference, then delete succeeds and the tag is gone.
+        assert_eq!(
+            core.handle(
+                &Request::UpdateBookmark {
+                    bookmark_id: bookmark_id.clone(),
+                    title: "mail".into(),
+                    remarks: String::new(),
+                    tags: vec![],
+                    linked_infos: vec![],
+                    urls: vec![],
+                },
+                &fp
+            ),
+            Response::Ok
+        );
         assert_eq!(
             core.handle(&Request::DeleteTag { id: tag_id.clone() }, &fp),
             Response::Ok
         );
-        assert!(
-            list_bookmarks(&mut core, &fp)[0].tags.is_empty(),
-            "deleting a tag removes bookmark references"
-        );
+        assert!(list_bookmarks(&mut core, &fp)[0].tags.is_empty());
 
         // Rename keeps uniqueness excluding itself; unknown id not-found.
         let Response::TagCreated { id: t2 } = core.handle(
@@ -5482,10 +5522,10 @@ mod tests {
         ));
     }
 
-    /// linkedInfo CRUD mirrors tag CRUD (global name uniqueness; delete
-    /// strips bookmark references).
+    /// linkedInfo CRUD mirrors tag CRUD (name AND value globally unique;
+    /// deleting a referenced linkedInfo is rejected).
     #[test]
-    fn linked_info_crud_with_reference_stripping() {
+    fn linked_info_crud_rejects_referenced_delete() {
         let (mut core, _dir, fp) = core_with_full_client();
         core.handle(&Request::Create {
             master_password: "pw".into(),
@@ -5505,6 +5545,20 @@ mod tests {
                 &Request::CreateLinkedInfo {
                     name: "backup".into(),
                     value: "other".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+        // Values are globally unique too (vipper checks both fields).
+        assert!(matches!(
+            core.handle(
+                &Request::CreateLinkedInfo {
+                    name: "other".into(),
+                    value: "backup@example.com".into(),
                 },
                 &fp
             ),
@@ -5553,14 +5607,34 @@ mod tests {
         let b = &list_bookmarks(&mut core, &fp)[0];
         assert_eq!(b.linked_infos[0].name, "backup-mail");
         assert_eq!(b.linked_infos[0].value, "backup@example.org");
+        // Referenced delete rejected; unbind then delete succeeds.
+        assert!(matches!(
+            core.handle(&Request::DeleteLinkedInfo { id: li_id.clone() }, &fp),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        assert_eq!(list_bookmarks(&mut core, &fp)[0].linked_infos.len(), 1);
+        assert_eq!(
+            core.handle(
+                &Request::UpdateBookmark {
+                    bookmark_id: bookmark_id.clone(),
+                    title: "mail".into(),
+                    remarks: String::new(),
+                    tags: vec![],
+                    linked_infos: vec![],
+                    urls: vec![],
+                },
+                &fp
+            ),
+            Response::Ok
+        );
         assert_eq!(
             core.handle(&Request::DeleteLinkedInfo { id: li_id }, &fp),
             Response::Ok
         );
-        assert!(
-            list_bookmarks(&mut core, &fp)[0].linked_infos.is_empty(),
-            "deleting a linkedInfo removes bookmark references"
-        );
+        assert!(list_bookmarks(&mut core, &fp)[0].linked_infos.is_empty());
         assert!(matches!(
             core.handle(
                 &Request::DeleteLinkedInfo {

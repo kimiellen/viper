@@ -187,8 +187,8 @@ describe('read-audit semantics (spec stories 25–26)', () => {
 
 // ── Tag / linkedInfo management-table semantics ─────────────────────────
 
-describe('tag CRUD semantics (management table; delete strips references)', () => {
-  it('enforces global name uniqueness, rejects empty names, and strips references on delete', async () => {
+describe('tag CRUD semantics (management table; referenced delete rejected)', () => {
+  it('enforces global name uniqueness, rejects empty names, and rejects deleting referenced tags', async () => {
     const { client } = await unlockedHarness();
 
     // Empty name → invalid-request (no id assigned).
@@ -236,7 +236,31 @@ describe('tag CRUD semantics (management table; delete strips references)', () =
       { id: workId, name: 'work', color: 'mauve' },
     ]);
 
-    // Delete STRIPS the references from every bookmark (wave-1 choice).
+    // Still referenced → delete is rejected and nothing changes.
+    expect(await client.deleteTag(workId)).toMatchObject({
+      result: 'error',
+      code: 'invalid-request',
+    });
+    list = await client.list();
+    if (list.result !== 'list') throw new Error('list failed');
+    for (const id of [b1, b2]) {
+      expect(list.bookmarks.find((b) => b.bookmark_id === id)?.tags).toEqual([
+        { id: workId, name: 'work', color: 'mauve' },
+      ]);
+    }
+
+    // Unbind both bookmarks, then the delete succeeds.
+    for (const id of [b1, b2]) {
+      expect(
+        await client.updateBookmark(id, {
+          title: id === b1 ? 'one' : 'two',
+          remarks: '',
+          tags: [],
+          linkedInfos: [],
+          urls: [],
+        }),
+      ).toEqual({ result: 'ok' });
+    }
     expect(await client.deleteTag(workId)).toEqual({ result: 'ok' });
     expect(await client.deleteTag(workId)).toMatchObject({ result: 'error', code: 'not-found' });
     list = await client.list();
@@ -260,11 +284,16 @@ describe('tag CRUD semantics (management table; delete strips references)', () =
 });
 
 describe('linked-info CRUD semantics', () => {
-  it('uniqueness, update propagation, delete strips references', async () => {
+  it('name+value uniqueness, update propagation, referenced delete rejected', async () => {
     const { client } = await unlockedHarness();
     const created = await client.createLinkedInfo('backup', 'b@example.com');
     const id = created.result === 'linked-info-created' ? created.id : '';
     expect(await client.createLinkedInfo('backup', 'x')).toMatchObject({
+      result: 'error',
+      code: 'duplicate',
+    });
+    // Values are unique too (vipper checks both fields).
+    expect(await client.createLinkedInfo('other', 'b@example.com')).toMatchObject({
       result: 'error',
       code: 'duplicate',
     });
@@ -287,6 +316,20 @@ describe('linked-info CRUD semantics', () => {
       { id, name: 'recovery', value: 'r@example.com' },
     ]);
 
+    // Referenced → rejected; unbind, then delete succeeds.
+    expect(await client.deleteLinkedInfo(id)).toMatchObject({
+      result: 'error',
+      code: 'invalid-request',
+    });
+    expect(
+      await client.updateBookmark(bookmarkId, {
+        title: 'mail',
+        remarks: '',
+        tags: [],
+        linkedInfos: [],
+        urls: [],
+      }),
+    ).toEqual({ result: 'ok' });
     expect(await client.deleteLinkedInfo(id)).toEqual({ result: 'ok' });
     expect(await client.deleteLinkedInfo(id)).toMatchObject({
       result: 'error',
@@ -457,9 +500,9 @@ describe('reference counting for the delete-strips confirm dialog', () => {
     expect(countLinkedInfoReferences(bookmarks, 'nope')).toBe(0);
   });
 
-  // 删除确认框显示的是「当前缓存里的引用数」；删除后核心已剥离引用，
-  // 再渲染同一区块时计数必须归零（否则确认框会重复报旧数字）。
-  it('the displayed count drops to zero after the core strips references', async () => {
+  // 被引用的 tag 删除被拒绝（vipper assertNotReferenced），计数保持；
+  // 解绑后删除成功，再渲染同一区块时计数归零。
+  it('the reference count marks the delete as blocked until the bookmark unbinds', async () => {
     const { client } = await unlockedHarness();
     const created = await client.createTag('work', 'blue');
     const tagId = created.result === 'tag-created' ? created.id : '';
@@ -475,9 +518,28 @@ describe('reference counting for the delete-strips confirm dialog', () => {
     if (before.result !== 'list') throw new Error('list failed');
     expect(countTagReferences(before.bookmarks, tagId)).toBe(1);
 
+    expect(await client.deleteTag(tagId)).toMatchObject({
+      result: 'error',
+      code: 'invalid-request',
+    });
+
+    let after = await client.list();
+    if (after.result !== 'list') throw new Error('list failed');
+    expect(countTagReferences(after.bookmarks, tagId)).toBe(1);
+
+    const bmId = after.bookmarks[0]!.bookmark_id;
+    expect(
+      await client.updateBookmark(bmId, {
+        title: 'mail',
+        remarks: '',
+        tags: [],
+        linkedInfos: [],
+        urls: [],
+      }),
+    ).toEqual({ result: 'ok' });
     expect(await client.deleteTag(tagId)).toEqual({ result: 'ok' });
 
-    const after = await client.list();
+    after = await client.list();
     if (after.result !== 'list') throw new Error('list failed');
     expect(countTagReferences(after.bookmarks, tagId)).toBe(0);
     expect(after.bookmarks[0]?.tags).toEqual([]);

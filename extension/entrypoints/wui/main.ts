@@ -153,13 +153,21 @@ const T = {
   },
   delTagTitle: { zh: (name: string) => `删除标签「${name}」？`, en: (name: string) => `Delete tag “${name}”?` },
   delTagBody: {
-    zh: (n: number) => `将从 ${n} 条书签中移除该标签的引用，不可恢复。`,
-    en: (n: number) => `Removes this tag's reference from ${n} bookmark(s). Cannot be undone.`,
+    zh: () => '该标签未被任何书签引用，删除后不可恢复。',
+    en: () => 'This tag is not referenced by any bookmark. Cannot be undone.',
+  },
+  tagInUse: {
+    zh: (n: number) => `被 ${n} 条书签引用，无法删除（先从书签移除该标签）`,
+    en: (n: number) => `Referenced by ${n} bookmark(s) — remove it from them first`,
   },
   delLinkTitle: { zh: (name: string) => `删除关联信息「${name}」？`, en: (name: string) => `Delete linked info “${name}”?` },
   delLinkBody: {
-    zh: (n: number) => `将从 ${n} 条书签中移除该关联信息的引用，不可恢复。`,
-    en: (n: number) => `Removes this linked info's reference from ${n} bookmark(s). Cannot be undone.`,
+    zh: () => '该关联信息未被任何书签引用，删除后不可恢复。',
+    en: () => 'This linked info is not referenced by any bookmark. Cannot be undone.',
+  },
+  linkInUse: {
+    zh: (n: number) => `被 ${n} 条书签引用，无法删除（先从书签移除该关联信息）`,
+    en: (n: number) => `Referenced by ${n} bookmark(s) — remove it from them first`,
   },
   delAccountTitle: { zh: (u: string) => `删除账号「${u}」？`, en: (u: string) => `Delete account “${u}”?` },
   delAccountBody: {
@@ -1636,13 +1644,14 @@ function renderSettingsTags(): void {
       nameIn.select();
     });
     edit.disabled = !writable;
+    const refCount = countTagReferences(model.bookmarks(), tag.id);
     const del = ghostBtn('✕', '删除', () => {
       void (async () => {
-        // 删除剥离引用（wave-1 语义）：确认框展示受影响书签数
-        const n = countTagReferences(model.bookmarks(), tag.id);
+        // 被引用的标签拒绝删除（vipper assertNotReferenced 语义）：
+        // 未被引用时确认后删除。
         const ok = await confirmDialog({
           title: T.delTagTitle[lang](tag.name),
-          body: T.delTagBody[lang](n),
+          body: T.delTagBody[lang](),
           okLabel: t('delOk'),
         });
         if (!ok) return;
@@ -1655,7 +1664,9 @@ function renderSettingsTags(): void {
         await model.init();
       })();
     });
-    del.disabled = !writable;
+    del.disabled = !writable || refCount > 0;
+    if (refCount > 0) del.title = T.tagInUse[lang](refCount);
+    if (refCount > 0) actions.append(el('span', 'row-hint', T.tagInUse[lang](refCount)));
     del.style.color = 'var(--danger)';
     actions.append(edit, del);
     rowEl.append(actions);

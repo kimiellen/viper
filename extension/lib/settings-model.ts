@@ -12,13 +12,14 @@ export function abbrevFingerprint(fingerprint: string): string {
   return fingerprint.length > 12 ? `${fingerprint.slice(0, 12)}…` : fingerprint;
 }
 
-/** How many bookmarks reference a tag: the count shown in the delete
- *  confirm dialog (deleting STRIPS the references — wave-1 semantics). */
+/** How many bookmarks reference a tag. >0 blocks the delete (vipper
+ *  `assertNotReferenced` semantics): the UI disables the affordance and
+ *  shows this count as the reason. */
 export function countTagReferences(bookmarks: ListBookmark[], tagId: string): number {
   return bookmarks.filter((b) => b.tags.some((t) => t.id === tagId)).length;
 }
 
-/** Same count for a linked info (delete strips references too). */
+/** Same count for a linked info (its delete is blocked while >0 too). */
 export function countLinkedInfoReferences(bookmarks: ListBookmark[], linkId: string): number {
   return bookmarks.filter((b) => b.linked_infos.some((l) => l.id === linkId)).length;
 }
