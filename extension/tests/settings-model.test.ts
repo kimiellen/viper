@@ -456,6 +456,32 @@ describe('reference counting for the delete-strips confirm dialog', () => {
     expect(countLinkedInfoReferences(bookmarks, 'l1')).toBe(1);
     expect(countLinkedInfoReferences(bookmarks, 'nope')).toBe(0);
   });
+
+  // 删除确认框显示的是「当前缓存里的引用数」；删除后核心已剥离引用，
+  // 再渲染同一区块时计数必须归零（否则确认框会重复报旧数字）。
+  it('the displayed count drops to zero after the core strips references', async () => {
+    const { client } = await unlockedHarness();
+    const created = await client.createTag('work', 'blue');
+    const tagId = created.result === 'tag-created' ? created.id : '';
+    await client.createBookmark({
+      title: 'mail',
+      remarks: '',
+      tags: [{ id: tagId, name: 'work', color: 'blue' }],
+      linkedInfos: [],
+      urls: [],
+    });
+
+    const before = await client.list();
+    if (before.result !== 'list') throw new Error('list failed');
+    expect(countTagReferences(before.bookmarks, tagId)).toBe(1);
+
+    expect(await client.deleteTag(tagId)).toEqual({ result: 'ok' });
+
+    const after = await client.list();
+    if (after.result !== 'list') throw new Error('list failed');
+    expect(countTagReferences(after.bookmarks, tagId)).toBe(0);
+    expect(after.bookmarks[0]?.tags).toEqual([]);
+  });
 });
 
 describe('auditRows (audit-log view-model)', () => {
