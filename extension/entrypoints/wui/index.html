@@ -4,9 +4,17 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>viper</title>
+    <!-- 首帧视图路由（同步、先于首帧绘制）：按 hash 打 data-view，
+         避免 #groups 打开时先闪书签视图；数据态最终来源是 main.ts -->
+    <script src="/wui-route.js"></script>
     <style>
-      /* manage 页私有：整页锁定视口高度，仅三块内部滚动（vipper wui 同构） */
+      /* wui 页私有：整页锁定视口高度，仅三块内部滚动（vipper wui 同构） */
       body { overflow: hidden; }
+      /* 首帧按 data-view 隐藏错误视图（main.ts 的 applyView 随后用内联
+         display 接管；两页都不用 hidden 属性——[hidden] !important 会压过这里） */
+      #page-groups { display: none; }
+      html[data-view='groups'] #page-bookmarks { display: none; }
+      html[data-view='groups'] #page-groups { display: flex; }
     </style>
   </head>
   <body>
@@ -120,6 +128,30 @@
             <div class="empty" data-zh="← 选择一条书签" data-en="← Select a bookmark">← 选择一条书签</div>
           </div>
           <div class="blk-body" id="contents-edit" hidden></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- groups 视图（wui.html#groups）：Wave 2 占位壳——chips 行 + 搜索框 +
+         挂载点；真实组数据与操作由 Wave 3 填进 #groups-mount -->
+    <div class="page" id="page-groups">
+      <div class="toolbar gp-chips" id="gp-chips">
+        <span class="gp-chip on" id="gp-chip-stub"
+          data-zh="（标签组 — Wave 3 挂载）"
+          data-en="(tab groups — Wave 3 mount)">（标签组 — Wave 3 挂载）</span>
+      </div>
+      <div class="gp-body">
+        <div class="gp-main" id="groups-mount"></div>
+        <div class="gp-side">
+          <input
+            class="input"
+            id="gp-search"
+            type="text"
+            placeholder="搜索书签加入当前组…（/）"
+            data-zh-ph="搜索书签加入当前组…（/）"
+            data-en-ph="Search bookmarks to add to the group… (/)"
+          />
+          <div class="gp-results" id="gp-results"></div>
         </div>
       </div>
     </div>

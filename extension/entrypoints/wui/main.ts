@@ -23,6 +23,8 @@ import type {
 import { PromptWatcher } from '../../lib/prompts';
 import { filterBookmarks } from '../../lib/search';
 import { applyStaticLang } from '../../lib/ui/i18n';
+import { groupsKey, resolveEscape, type WuiKeyState } from '../../lib/wui-keys';
+import { WuiRouter, type WuiView } from '../../lib/wui-router';
 import {
   applyTheme,
   loadPrefs,
@@ -34,9 +36,13 @@ import {
 } from '../../lib/ui/prefs';
 
 /**
- * 管理页（vipper wui 移植皮）：toolbar（active/archived seg · 拼音搜索 ·
- * TAGS/LINS 过滤 · ＋新增）+ 三块（Settings 手风琴 / results 表 / contents
- * 展示↔编辑）+ 解锁门控覆盖层 + 🔔 提示横幅。
+ * wui 单页（vipper wui 移植皮）：单 HTML 页面按 hash 切两个视图——
+ * `#` 书签视图（toolbar + 三块：Settings 手风琴 / results 表 / contents
+ * 展示↔编辑）与 `#groups` 标签组视图（Wave 2 占位壳：chips + 搜索框 +
+ * #groups-mount 挂载点）；解锁是页内全屏覆盖层，不参与 hash 路由。
+ *
+ * 窗口形态：由 background 的 LauncherManager 以 type:'popup' 居中浮窗
+ * 打开（Alt+. / Alt+, toggle），无 blur 自动关窗；Esc 逐层退出后关窗。
  *
  * 数据层不变：仍是 `ManageModel` + `ViperClient`（经 background 中继到
  * viper-core）。本文件只是 DOM 适配层；所有策略在 core。
@@ -1504,7 +1510,11 @@ function renderFilterPops(): void {
 let submenu: { urls: { url: string }[]; idx: number; onPick: (url: string) => void } | null = null;
 
 function openUrl(url: string): void {
-  void browser.tabs.create({ url });
+  // 经 background 在来源窗口（来源组）开标签并关掉 wui 弹窗
+  // （vipper launcherSource 语义）；消息失败退化为当前窗口新建标签。
+  void browser.runtime
+    .sendMessage({ type: 'viper:open-url', url })
+    .catch(() => browser.tabs.create({ url }));
 }
 
 function showSubmenu(entry: ListBookmark, onPick: (url: string) => void): void {
@@ -1582,7 +1592,67 @@ $('#confirm-overlay').addEventListener('keydown', (e) => {
   settleConfirm(false);
 });
 
+// ---------- 视图路由（# 书签 / #groups 标签组；解锁是页内覆盖层） ----------
+
+function applyView(view: WuiView): void {
+  document.documentElement.dataset.view = view;
+  $('#page-bookmarks').style.display = view === 'bookmarks' ? 'flex' : 'none';
+  $('#page-groups').style.display = view === 'groups' ? 'flex' : 'none';
+  if (view === 'bookmarks') $('#search').focus();
+}
+
+const router = new WuiRouter({ initialHash: location.hash, onView: applyView });
+window.addEventListener('hashchange', () => router.navigate(location.hash));
+
+// ---------- groups 视图壳（Wave 2：chips + 搜索框；数据与操作 Wave 3） ----------
+
+let gpChipIdx = 0;
+
+function gpChips(): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>('#gp-chips .gp-chip')];
+}
+
+function gpSelectChip(idx: number): void {
+  const chips = gpChips();
+  if (chips.length === 0) return;
+  gpChipIdx = Math.min(chips.length - 1, Math.max(0, idx));
+  chips.forEach((chip, i) => chip.classList.toggle('on', i === gpChipIdx));
+}
+
+function handleGroupsKey(e: KeyboardEvent): void {
+  const action = groupsKey(e, {
+    searchFocused: document.activeElement?.id === 'gp-search',
+  });
+  if (!action) return;
+  switch (action.type) {
+    case 'move-chip':
+      gpSelectChip(gpChipIdx + action.delta);
+      break;
+    case 'focus-search':
+      $('#gp-search').focus();
+      break;
+    case 'blur-search':
+      ($('#gp-search') as HTMLInputElement).blur();
+      break;
+    // open-group / move-result / pick-result：Wave 3 挂载（壳无组数据/结果列表）
+    default:
+      break;
+  }
+  e.preventDefault();
+}
+
 // ---------- 键盘导航 ----------
+
+function keyState(): WuiKeyState {
+  return {
+    view: router.view,
+    confirmOpen: confirmResolve !== null,
+    submenuOpen: submenu !== null,
+    editing: editing !== false,
+    groupsFormOpen: false, // Wave 3 挂载（壳无表单）
+    groupsSearchFocused: document.activeElement?.id === 'gp-search',
+  };
+}
 
 function moveSelection(delta: number): void {
   if (filtered.length === 0) return;
@@ -1609,6 +1679,31 @@ function ensureSelectionVisible(): void {
 
 document.addEventListener('keydown', (e) => {
   if (!mainReady) return;
+  // Esc 逐层退出（lib/wui-keys.ts 判定）：确认弹窗（模态自理）→
+  // 二级菜单 → 编辑态 → groups 表单/搜索 → 关窗口
+  if (e.key === 'Escape') {
+    switch (resolveEscape(keyState())) {
+      case 'modal':
+        return; // 确认弹窗自行处理（其 keydown 已 stopPropagation）
+      case 'close-submenu':
+        hideSubmenu();
+        break;
+      case 'exit-edit':
+        exitEdit();
+        void renderDetail();
+        break;
+      case 'blur-search':
+        ($('#gp-search') as HTMLInputElement).blur();
+        break;
+      case 'close-form':
+        break; // Wave 3 挂载（壳无表单）
+      case 'close-window':
+        window.close();
+        break;
+    }
+    e.preventDefault();
+    return;
+  }
   if (confirmResolve) return; // 确认弹窗是模态
   if (submenu) {
     if (e.key === 'ArrowDown') moveSubmenu(1);
@@ -1617,18 +1712,15 @@ document.addEventListener('keydown', (e) => {
       const s = submenu;
       hideSubmenu();
       s.onPick(s.urls[s.idx]!.url);
-    } else if (e.key === 'Escape') hideSubmenu();
-    else return;
+    } else return;
     e.preventDefault();
     return;
   }
-  if (editing !== false) {
-    if (e.key === 'Escape') {
-      exitEdit();
-      void renderDetail();
-    }
+  if (router.view === 'groups') {
+    handleGroupsKey(e);
     return;
   }
+  if (editing !== false) return; // 编辑态不劫持任何键
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     moveSelection(e.key === 'ArrowDown' ? 1 : -1);
     e.preventDefault();

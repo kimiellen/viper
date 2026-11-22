@@ -7,7 +7,7 @@ import type { ClientInfo } from './protocol';
  * out-of-band），面板只做信息展示——轮询 `list-clients`，把 pending
  * 客户端渲染给视图。无超时拒绝：core 侧的 pending 登记持续存在。
  *
- * 视图接口与 `popup-model.ts` 的 View 同款：DOM 胶水留在页面里，
+ * 视图接口与 wui 页面同款：DOM 胶水留在页面里，
  * 契约测试用假视图断言可观察行为。
  */
 

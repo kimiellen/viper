@@ -48,7 +48,7 @@ export interface LauncherDeps {
       width: number;
       height: number;
       focused: boolean;
-    }): Promise<{ id?: number }>;
+    }): Promise<{ id?: number } | undefined>;
     remove(windowId: number): Promise<void>;
     update(windowId: number, info: { focused: boolean }): Promise<unknown>;
   };

@@ -3,9 +3,17 @@ import { defineBackground } from 'wxt/utils/define-background';
 
 import { ViperClient } from '../lib/client';
 import { ConfirmWindowManager } from '../lib/confirm-window';
+import { LauncherManager } from '../lib/launcher';
+import type { DisplayLike } from '../lib/launcher-size';
 import { NativeChannel, type FrameTransport } from '../lib/native';
 import { PromptWatcher } from '../lib/prompts';
 import { SessionController, wireIdleLock } from '../lib/session-controller';
+import {
+  buildGroupSequence,
+  resolveTargetGroup,
+  resolveTargetTab,
+  UNGROUPED,
+} from '../lib/tabnav';
 import type { Request } from '../lib/protocol';
 
 /**
@@ -15,8 +23,12 @@ import type { Request } from '../lib/protocol';
  * and the v1 interim auto-lock: `chrome.idle` reporting the system
  * `locked` state → lock the core (spec story 7).
  *
- * The popup never touches the native port; it sends request messages here
- * and gets the core's responses relayed back.
+ * 窗口层（vipper 移植）：wui 弹窗由 LauncherManager 收口（Alt+. 书签视图 /
+ * Alt+, #groups 视图 toggle；锁定态 autofill 引导 show() 只聚焦不 toggle）；
+ * 确认窗由 ConfirmWindowManager 收口。无 browser action popup——入口纯键盘。
+ *
+ * The wui page never touches the native port; it sends request messages
+ * here and gets the core's responses relayed back.
  */
 
 /** Native messaging host name (see native-messaging/com.viper.shim.json). */
@@ -43,7 +55,43 @@ class PortFrameTransport implements FrameTransport {
   }
 }
 
+/** chrome.system.display 不在 webextension-polyfill 类型里（Firefox 无此
+ *  API）；结构子集访问，不可用时 LauncherManager 回退默认尺寸。 */
+function getDisplays(): Promise<DisplayLike[]> {
+  const display = (
+    globalThis as unknown as {
+      chrome?: { system?: { display?: { getInfo(): Promise<DisplayLike[]> } } };
+    }
+  ).chrome?.system?.display;
+  return display ? display.getInfo() : Promise.resolve([]);
+}
+
 export default defineBackground(() => {
+  // wui 弹窗管理（vipper background.ts:72-147 移植）：Alt+. / Alt+, toggle、
+  // 尺寸按来源显示器 workArea×5/6、来源 tab 记忆（storage.session）。
+  const launcher = new LauncherManager({
+    windows: {
+      getAll: () => browser.windows.getAll({ populate: true }),
+      getLastFocused: () => browser.windows.getLastFocused(),
+      create: (options) => browser.windows.create(options),
+      remove: (windowId) => browser.windows.remove(windowId),
+      update: (windowId, info) => browser.windows.update(windowId, info),
+    },
+    tabs: {
+      queryActive: () => browser.tabs.query({ active: true, currentWindow: true }),
+      create: (options) => browser.tabs.create(options),
+      group: (options) =>
+        browser.tabs.group({ ...options, tabIds: options.tabIds as [number, ...number[]] }),
+    },
+    session: {
+      get: async (key) => (await browser.storage.session.get(key))[key],
+      set: (key, value) => browser.storage.session.set({ [key]: value }),
+      remove: (key) => browser.storage.session.remove(key),
+    },
+    displays: getDisplays,
+    wuiUrl: (view) => browser.runtime.getURL(view === 'groups' ? '/wui.html#groups' : '/wui.html'),
+  });
+
   let controllerPromise: Promise<SessionController> | null = null;
   // 确认窗管理（vipper §7）：跟踪 windowId→prompt、关窗=拒绝、60s 超时。
   let confirmWindows: ConfirmWindowManager | null = null;
@@ -93,7 +141,17 @@ export default defineBackground(() => {
     return controllerPromise;
   }
 
-  browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    // wui 回车打开书签：在来源窗口（来源组）开标签并关掉 wui 弹窗。
+    if (message?.type === 'viper:open-url' && typeof message.url === 'string') {
+      void launcher.openInSource(message.url, sender.tab?.windowId);
+      return undefined;
+    }
+    // content script：锁定态 autofill 引导 → 打开/聚焦 wui 解锁页（不 toggle）。
+    if (message?.type === 'viper:open-launcher') {
+      void launcher.show();
+      return undefined;
+    }
     const request = message?.request as Request | undefined;
     if (message?.type !== 'core-request' || !request?.op) return undefined;
     // 确认窗手动结案：清除 60s 超时兜底，页面随后自行 window.close()
@@ -147,4 +205,104 @@ export default defineBackground(() => {
     );
     return true; // async sendResponse
   });
+
+  // ---------- 命令分派（manifest commands；vipper 移植，键位按用户口径调换了
+  //              H/L 与 J/K：Alt+J/K 切组、Alt+H/L 组内切标签，均不环绕） ----------
+
+  browser.commands.onCommand.addListener((command) => void handleCommand(command));
+
+  async function handleCommand(command: string): Promise<void> {
+    switch (command) {
+      case 'open-launcher':
+        return launcher.openBookmarks();
+      case 'open-groups':
+        return launcher.openGroups();
+      case 'autofill':
+        return handleAutofill();
+      case 'group-prev':
+        return switchGroup(-1);
+      case 'group-next':
+        return switchGroup(1);
+      case 'tab-prev':
+        return switchTab(-1);
+      case 'tab-next':
+        return switchTab(1);
+    }
+  }
+
+  /** Alt+P：当前页面主动填充；锁定态由 content script 引导打开 wui 解锁页 */
+  async function handleAutofill(): Promise<void> {
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id === undefined || !tab.url) return;
+    try {
+      await browser.tabs.sendMessage(tab.id, { type: 'viper:autofill-now' });
+    } catch {
+      // 无 content script（扩展重载前的页面 / chrome:// 等）→ 无事可做
+    }
+  }
+
+  /** 每组上次活跃标签的 storage.session key（SW 可回收，不依赖内存态） */
+  function lastActiveKey(windowId: number, groupId: number | null): string {
+    return `lastActive:${windowId}:${groupId ?? 'implicit'}`;
+  }
+
+  /** 记忆标签激活事件，供切组时恢复到组内上次活跃标签 */
+  browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
+    void (async () => {
+      try {
+        const tab = await browser.tabs.get(tabId); // 激活瞬间标签可能已被关闭
+        const gid = tab.groupId === UNGROUPED ? null : tab.groupId;
+        await browser.storage.session.set({ [lastActiveKey(windowId, gid)]: tabId });
+      } catch {
+        // 标签已不存在则放弃本次记忆
+      }
+    })();
+  });
+
+  /** Alt+J/K：按视觉顺序切换到前/后一个组，折叠其他组，不环绕 */
+  async function switchGroup(direction: -1 | 1): Promise<void> {
+    const [active] = await browser.tabs.query({ active: true, currentWindow: true });
+    if (active?.id === undefined || active.windowId === undefined) return;
+
+    const tabs = (await browser.tabs.query({ windowId: active.windowId })).sort(
+      (a, b) => a.index - b.index,
+    );
+    const seq = buildGroupSequence(tabs);
+    const target = resolveTargetGroup(seq, active.id, direction);
+    if (!target) return;
+
+    // 优先恢复目标组上次活跃的标签；记忆失效（标签已关闭/移出）则取组内首个
+    const key = lastActiveKey(active.windowId, target.groupId);
+    const remembered = (await browser.storage.session.get(key))[key] as number | undefined;
+    const targetTabId =
+      remembered && target.tabIds.includes(remembered) ? remembered : target.tabIds[0];
+    if (targetTabId === undefined) return;
+
+    await browser.tabs.update(targetTabId, { active: true });
+
+    // 折叠其他真实组、展开目标组；目标是隐式组时折叠所有真实组
+    await Promise.all(
+      seq
+        .filter((g): g is { groupId: number; tabIds: number[] } => g.groupId !== null)
+        .map((g) =>
+          browser.tabGroups.update(g.groupId, { collapsed: g.groupId !== target.groupId }),
+        ),
+    );
+  }
+
+  /** Alt+H/L：当前组（含隐式组）内左/右切换标签，不跨组、不环绕 */
+  async function switchTab(direction: -1 | 1): Promise<void> {
+    const [active] = await browser.tabs.query({ active: true, currentWindow: true });
+    if (active?.id === undefined || active.windowId === undefined) return;
+
+    const tabs = (await browser.tabs.query({ windowId: active.windowId })).sort(
+      (a, b) => a.index - b.index,
+    );
+    const cur = buildGroupSequence(tabs).find((g) => g.tabIds.includes(active.id!));
+    if (!cur) return;
+
+    const targetTabId = resolveTargetTab(cur, active.id, direction);
+    if (targetTabId === null) return;
+    await browser.tabs.update(targetTabId, { active: true });
+  }
 });
