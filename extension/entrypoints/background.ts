@@ -55,16 +55,21 @@ export default defineBackground(() => {
         // when the screen locks.
         wireIdleLock(browser.idle, controller);
         // 🔔 prompt channel (ticket 07): poll the core for exposure
-        // prompts; badge the action and surface the manage page when one
-        // arrives (the queued cli fetch waits for the decision).
+        // prompts; badge the action and surface the confirm window when
+        // one arrives (the queued cli fetch waits for the decision).
         const watcher = new PromptWatcher(new ViperClient(channel));
         let knownPromptIds = new Set<string>();
         watcher.subscribe((prompts) => {
           void browser.action.setBadgeText({ text: prompts.length > 0 ? '🔔' : '' });
           const fresh = prompts.filter((p) => !knownPromptIds.has(p.id));
           knownPromptIds = new Set(prompts.map((p) => p.id));
-          if (fresh.length > 0) {
-            void browser.tabs.create({ url: browser.runtime.getURL('/manage.html') });
+          for (const prompt of fresh) {
+            void browser.windows.create({
+              url: browser.runtime.getURL(`/confirm.html?kind=authz&req=${prompt.id}`),
+              type: 'popup',
+              width: 480,
+              height: 620,
+            });
           }
         });
         watcher.start();

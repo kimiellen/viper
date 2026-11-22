@@ -12,7 +12,13 @@ import type {
  * thin view over this DOM-free model; the entrypoint maps `ManageView`
  * calls onto DOM nodes.
  */
-export type ManageMode = 'loading' | 'pairing-pending' | 'locked' | 'unlocked' | 'error';
+export type ManageMode =
+  | 'loading'
+  | 'pairing-pending'
+  | 'no-vault'
+  | 'locked'
+  | 'unlocked'
+  | 'error';
 
 /** What the management page renders to (DOM adapter in the entrypoint). */
 export interface ManageView {
@@ -95,6 +101,11 @@ export class ManageModel {
     return this.state === 'unlocked';
   }
 
+  /** The last probed core state (the DOM layer's gate routing). */
+  vaultState(): VaultState | 'pairing-pending' | 'unreachable' {
+    return this.state;
+  }
+
   /** The unfiltered metadata cache (for pickers / tests). */
   bookmarks(): ListBookmark[] {
     return this.all;
@@ -106,9 +117,11 @@ export class ManageModel {
         ? 'unlocked'
         : this.state === 'locked'
           ? 'locked'
-          : this.state === 'pairing-pending'
-            ? 'pairing-pending'
-            : 'error',
+          : this.state === 'no-vault'
+            ? 'no-vault'
+            : this.state === 'pairing-pending'
+              ? 'pairing-pending'
+              : 'error',
     );
     if (this.state === 'corrupt') {
       this.view.setError('vault.json failed to parse; the core is in read-only error state.');
