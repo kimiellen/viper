@@ -28,6 +28,9 @@ interface MockBookmark {
   linked_infos: Array<{ id: string; name: string; value: string }>;
   urls: Array<{ url: string; match: 'host' | 'exact' | 'prefix' }>;
   accounts: string[];
+  /** Account passwords by username (what `get-accounts` decrypts to);
+   *  `accounts` stays the username-only list projection. */
+  passwords: Record<string, string>;
   records: MockRecord[];
   created_at: number;
   updated_at: number;
@@ -203,6 +206,7 @@ export class MockCore {
             linked_infos: [],
             urls: [],
             accounts: [],
+            passwords: {},
             records: [],
             created_at: this.now,
             updated_at: this.now,
@@ -266,6 +270,7 @@ export class MockCore {
           linked_infos: this.resolveLinkedInfos(request.linked_infos ?? []),
           urls: (request.urls ?? []).map((u) => ({ ...u })),
           accounts: [],
+          passwords: {},
           records: [],
           created_at: this.now,
           updated_at: this.now,
@@ -472,6 +477,94 @@ export class MockCore {
         return this.mockSync('git pull');
       case 'git-push':
         return this.mockSync('git push');
+      // ── Autofill & save interception (spec stories 13, 17; ticket 08) ──
+      case 'get-accounts': {
+        if (this.state === 'locked') {
+          return {
+            result: 'error',
+            code: 'locked',
+            message: `vault is locked; cannot fetch accounts for ${request.bookmark_id}`,
+          };
+        }
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        return {
+          result: 'accounts',
+          bookmark_id: bookmark.bookmark_id,
+          accounts: bookmark.accounts.map((username) => ({
+            username,
+            password: bookmark.passwords[username] ?? '',
+          })),
+        };
+      }
+      case 'save-login': {
+        if (!request.username || !request.password) {
+          return {
+            result: 'error',
+            code: 'invalid-request',
+            message: 'username and password must be non-empty',
+          };
+        }
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        if (request.bookmark_id !== undefined) {
+          const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+          if (!bookmark) {
+            return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+          }
+          const updated = bookmark.accounts.includes(request.username);
+          if (updated) {
+            bookmark.passwords[request.username] = request.password;
+          } else {
+            bookmark.accounts.push(request.username);
+            bookmark.passwords[request.username] = request.password;
+          }
+          bookmark.updated_at = ++this.now;
+          return {
+            result: 'login-saved',
+            bookmark_id: bookmark.bookmark_id,
+            title: bookmark.title,
+            username: request.username,
+            updated,
+          };
+        }
+        if (!request.title) {
+          return {
+            result: 'error',
+            code: 'invalid-request',
+            message: 'title is required when save-login creates a bookmark',
+          };
+        }
+        // Story 13: the automatic path dedups clashing titles, never blocks.
+        const title = this.dedupTitle(request.title);
+        const bookmark: MockBookmark = {
+          bookmark_id: this.newId(),
+          title,
+          remarks: '',
+          status: 'active',
+          tags: [],
+          linked_infos: [],
+          urls: [{ url: request.url, match: request.match }],
+          accounts: [request.username],
+          passwords: { [request.username]: request.password },
+          records: [],
+          created_at: this.now,
+          updated_at: this.now,
+          last_used_at: this.now,
+        };
+        this.bookmarks.push(bookmark);
+        return {
+          result: 'login-saved',
+          bookmark_id: bookmark.bookmark_id,
+          title,
+          username: request.username,
+          updated: false,
+        };
+      }
       default:
         return { result: 'error', code: 'invalid-request', message: 'unsupported by the mock' };
     }
@@ -497,6 +590,16 @@ export class MockCore {
           comment: input.comment ?? '',
           socketExposure: input.socket_exposure ?? { mode: 'deny' },
         };
+    }
+  }
+
+  /** Numeric-suffix title dedup (spec story 13), mirroring model::dedup. */
+  private dedupTitle(want: string): string {
+    const used = new Set(this.bookmarks.map((b) => b.title));
+    if (!used.has(want)) return want;
+    for (let n = 2; ; n++) {
+      const candidate = `${want} (${n})`;
+      if (!used.has(candidate)) return candidate;
     }
   }
 

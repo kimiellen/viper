@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::model::{BookmarkStatus, LinkedInfo, SocketExposure, Tag, UrlRule};
+use crate::model::{BookmarkStatus, LinkedInfo, MatchRule, SocketExposure, Tag, UrlRule};
 
 /// Self-describing ciphertext packet carried on the wire after the
 /// handshake: `{"v":1,"iv":"<b64>","data":"<b64>"}` (DESIGN.md §3).
@@ -180,6 +180,35 @@ pub enum Request {
     /// repo initialized? remote configured?
     GitStatus,
 
+    // ── Autofill & save interception (spec stories 13, 17; ticket 08) ───
+    /// Fetch a bookmark's decrypted login accounts for autofill. A secret
+    /// read: unlocked vault only, every fetch audited per account. The
+    /// capability matrix restricts it to `full` clients (the extension
+    /// channel) automatically.
+    GetAccounts { bookmark_id: String },
+    /// The automatic save-interception path: attach the submitted login to
+    /// the bookmark `bookmark_id` (a repeated username updates its
+    /// password in place), or — with `bookmark_id` absent — create a new
+    /// bookmark titled `title`, deduping a clashing title with a numeric
+    /// suffix (spec story 13: automatic paths never block on naming).
+    /// Writes require an unlocked vault (ticket 08).
+    SaveLogin {
+        /// Attach to this bookmark; absent = create a new one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bookmark_id: Option<String>,
+        /// Title for the new bookmark (required when `bookmark_id` is
+        /// absent); clashing titles are deduped (`" (2)"`, `" (3)"`, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// URL rule stored on a newly created bookmark so the next visit
+        /// autofills.
+        url: String,
+        #[serde(rename = "match")]
+        match_: MatchRule,
+        username: String,
+        password: String,
+    },
+
     // ── Plaintext export / import + 恢复合同 (spec stories 30, 36–39;
     // ADR-0001; ticket 11). Management ops: unlocked vault + `full`
     // capability. ─────────────────────────────────────────────────────
@@ -295,6 +324,21 @@ pub enum Response {
         stdout: String,
         stderr: String,
     },
+    /// `get-accounts` succeeded: the bookmark's decrypted login
+    /// credentials (autofill, ticket 08).
+    Accounts {
+        bookmark_id: String,
+        accounts: Vec<AccountCredentials>,
+    },
+    /// `save-login` succeeded: the target bookmark (id + effective —
+    /// possibly deduped — title) and whether an existing account's
+    /// password was updated (`updated`) vs a new account appended.
+    LoginSaved {
+        bookmark_id: String,
+        title: String,
+        username: String,
+        updated: bool,
+    },
     /// `export-plaintext` succeeded: the whole vault as one
     /// deliberately-unencrypted JSON document (ADR-0001). `exported_at`
     /// (epoch ms) is what the extension persists for the export-age
@@ -302,6 +346,14 @@ pub enum Response {
     Exported { json: String, exported_at: u64 },
     /// The request was rejected or failed.
     Error { code: ErrorCode, message: String },
+}
+
+/// A decrypted login credential as served by [`Response::Accounts`]
+/// (plaintext over the encrypted channel only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCredentials {
+    pub username: String,
+    pub password: String,
 }
 
 /// One bookmark in a [`Response::List`]: plaintext metadata only
@@ -629,6 +681,52 @@ mod tests {
         .unwrap();
         assert_eq!(output["result"], "git-output");
         assert_eq!(output["exit_code"], 1);
+    }
+
+    #[test]
+    fn autofill_ops_are_kebab_case() {
+        let json = serde_json::to_value(Request::GetAccounts {
+            bookmark_id: "id".into(),
+        })
+        .unwrap();
+        assert_eq!(json["op"], "get-accounts");
+
+        // save-login: the rule kind serializes as `match` (the model's
+        // wire name); absent optionals stay off the wire.
+        let json = serde_json::to_value(Request::SaveLogin {
+            bookmark_id: None,
+            title: Some("mail.example.com".into()),
+            url: "https://mail.example.com/login".into(),
+            match_: MatchRule::Host,
+            username: "alice".into(),
+            password: "p@ss".into(),
+        })
+        .unwrap();
+        assert_eq!(json["op"], "save-login");
+        assert_eq!(json["match"], "host");
+        assert!(json.get("bookmark_id").is_none());
+        assert_eq!(json["title"], "mail.example.com");
+
+        let json = serde_json::to_value(Response::Accounts {
+            bookmark_id: "id".into(),
+            accounts: vec![AccountCredentials {
+                username: "alice".into(),
+                password: "p@ss".into(),
+            }],
+        })
+        .unwrap();
+        assert_eq!(json["result"], "accounts");
+        assert_eq!(json["accounts"][0]["username"], "alice");
+
+        let json = serde_json::to_value(Response::LoginSaved {
+            bookmark_id: "id".into(),
+            title: "t".into(),
+            username: "alice".into(),
+            updated: false,
+        })
+        .unwrap();
+        assert_eq!(json["result"], "login-saved");
+        assert_eq!(json["updated"], false);
     }
 
     #[test]

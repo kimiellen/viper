@@ -122,8 +122,29 @@ fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         Response::Error { message, .. } => Err(message),
-        // The cli has no git subcommands (the buttons live in the
-        // extension); the arms exist only for exhaustiveness.
+        // The cli has no autofill subcommands (they are the extension's
+        // channel); the arms exist only for exhaustiveness.
+        Response::Accounts { accounts, .. } => {
+            for a in accounts {
+                println!("{}\t{}", a.username, a.password);
+            }
+            Ok(())
+        }
+        Response::LoginSaved {
+            bookmark_id,
+            title,
+            username,
+            updated,
+        } => {
+            println!("{bookmark_id}\t{title}\t{username}\tupdated:{updated}");
+            Ok(())
+        }
+        // The cli has no export subcommand (plaintext export lives in the
+        // extension, spec story 36); the arm exists for exhaustiveness.
+        Response::Exported { json, .. } => {
+            print!("{json}");
+            Ok(())
+        }
         Response::GitStatus { initialized, remote } => {
             println!("initialized: {initialized}");
             println!("remote: {}", remote.as_deref().unwrap_or("(none)"));
