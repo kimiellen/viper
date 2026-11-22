@@ -195,6 +195,27 @@ export class ViperClient {
       password: input.password,
     });
   }
+
+  // ── Plaintext export / import + 恢复合同 (spec stories 30, 36–39;
+  // ADR-0001; ticket 11). Thin wrappers; all policy lives in the core. ──
+
+  /** Export the whole vault as deliberately-unencrypted JSON (unlocked
+   *  only; the core decrypts every `$enc` field). */
+  exportPlaintext(): Promise<Response> {
+    return this.channel.call({ op: 'export-plaintext' });
+  }
+
+  /** Import a plaintext export document (validated in full before a
+   *  single byte is written — iron rule 3). */
+  importPlaintext(json: string): Promise<Response> {
+    return this.channel.call({ op: 'import-plaintext', json });
+  }
+
+  /** Clear local vault data — password-change step 1 (clear → create →
+   *  import). Works from any state, including locked/corrupt. */
+  destroyVault(): Promise<Response> {
+    return this.channel.call({ op: 'destroy-vault' });
+  }
 }
 
 /** Type guard for `error` responses (the UI branches on `code`). */

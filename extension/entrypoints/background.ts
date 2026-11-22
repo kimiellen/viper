@@ -94,6 +94,10 @@ export default defineBackground(() => {
           return controller.gitPull();
         case 'git-push':
           return controller.gitPush();
+        // Password-change step 1 (ADR-0001, ticket 11): state-changing —
+        // go through the controller so the popup flips to no-vault.
+        case 'destroy-vault':
+          return controller.destroyVault();
         default:
           // CRUD / get / exposure ops (ticket 06) and later surfaces
           // (export) pass through; the core owns all policy and rejects

@@ -116,6 +116,28 @@ export class SessionController {
     return this.run(() => this.client.gitPush());
   }
 
+  // ── Plaintext export / import (spec stories 30, 36–39; ticket 11) ────
+
+  /** Plaintext export; does not change the vault state (no publish). */
+  exportPlaintext(): Promise<Response> {
+    return this.run(() => this.client.exportPlaintext());
+  }
+
+  /** Plaintext import; does not change the lock state (no publish). */
+  importPlaintext(json: string): Promise<Response> {
+    return this.run(() => this.client.importPlaintext(json));
+  }
+
+  /** Clear local vault data (password-change step 1): on success the
+   *  vault is gone, so the session publishes `no-vault` — the popup then
+   *  offers the create-master-password prompt (step 2). */
+  async destroyVault(): Promise<Response> {
+    const response = await this.run(() => this.client.destroyVault());
+    if (response.result === 'ok') this.publish({ result: 'status', state: 'no-vault' });
+    else this.publish(response);
+    return response;
+  }
+
   /** Test hook: settle all queued operations. */
   async whenIdle(): Promise<void> {
     await this.queue;
