@@ -27,6 +27,12 @@ import type {
 } from '../../lib/protocol';
 import { PromptWatcher } from '../../lib/prompts';
 import { filterBookmarks } from '../../lib/search';
+import {
+  abbrevFingerprint,
+  auditRows,
+  countLinkedInfoReferences,
+  countTagReferences,
+} from '../../lib/settings-model';
 import { applyStaticLang } from '../../lib/ui/i18n';
 import { groupsKey, resolveEscape, type WuiKeyState } from '../../lib/wui-keys';
 import { WuiRouter, type WuiView } from '../../lib/wui-router';
@@ -122,25 +128,39 @@ const T = {
   socketPath: { zh: '条目引用', en: 'entry ref' },
   copyRef: { zh: '复制条目引用（viper-cli get 用）', en: 'Copy entry ref (for viper-cli get)' },
   accountsRoHint: {
-    zh: '账号由登录保存拦截创建/更新；此处只读（后续微调）。',
-    en: 'Accounts are created/updated by the login save interceptor; read-only here (fine-tune later).',
+    zh: '账号由登录保存拦截创建/更新；此处可手动增删改密码。',
+    en: 'Accounts are created/updated by the login save interceptor; you can also manage them here.',
   },
-  tagsStubHint: {
-    zh: 'viper-core 暂无独立 tag 管理接口：新建标签请在书签编辑态完成，重命名/删除后续微调。',
-    en: 'viper-core has no standalone tag ops yet: create tags from the bookmark editor; rename/delete fine-tuned later.',
+  add: { zh: '添加', en: 'Add' },
+  autoArchive: { zh: '自动归档天数（0 = 关闭）', en: 'Auto-archive days (0 = off)' },
+  day: { zh: '天', en: 'days' },
+  refresh: { zh: '刷新', en: 'Refresh' },
+  auditEmpty: { zh: '（暂无审计记录）', en: '(no audit entries)' },
+  clientsCliHint: {
+    zh: '配对批准在 CLI 侧执行（viper-cli pairing approve）；此处可查看与撤销。',
+    en: 'Pairing approval happens CLI-side (viper-cli pairing approve); this list is view/revoke only.',
   },
-  linksStubHint: {
-    zh: 'viper-core 暂无独立关联信息管理接口：请在书签编辑态增删（后续微调）。',
-    en: 'viper-core has no standalone linked-info ops yet: edit them from the bookmark editor (fine-tune later).',
+  delTagTitle: { zh: (name: string) => `删除标签「${name}」？`, en: (name: string) => `Delete tag “${name}”?` },
+  delTagBody: {
+    zh: (n: number) => `将从 ${n} 条书签中移除该标签的引用，不可恢复。`,
+    en: (n: number) => `Removes this tag's reference from ${n} bookmark(s). Cannot be undone.`,
   },
-  clientsStubHint: {
-    zh: '配对管理在 viper-cli 侧（pairing list / approve）；扩展暂无客户端清单接口（后续微调）。',
-    en: 'Pairing is administered from viper-cli (pairing list / approve); the extension has no client-list op yet (fine-tune later).',
+  delLinkTitle: { zh: (name: string) => `删除关联信息「${name}」？`, en: (name: string) => `Delete linked info “${name}”?` },
+  delLinkBody: {
+    zh: (n: number) => `将从 ${n} 条书签中移除该关联信息的引用，不可恢复。`,
+    en: (n: number) => `Removes this linked info's reference from ${n} bookmark(s). Cannot be undone.`,
   },
-  auditStubHint: {
-    zh: '审计由 viper-core 落盘；扩展暂无审计查询接口（后续微调）。',
-    en: 'Audit is recorded by viper-core; the extension has no audit query op yet (fine-tune later).',
+  delAccountTitle: { zh: (u: string) => `删除账号「${u}」？`, en: (u: string) => `Delete account “${u}”?` },
+  delAccountBody: {
+    zh: '物理删除该账号（无墓碑，ADR-0002），不可恢复。',
+    en: 'Physically deletes this account (no tombstones, ADR-0002). Cannot be undone.',
   },
+  revokeTitle: { zh: (name: string) => `撤销客户端「${name}」？`, en: (name: string) => `Revoke client “${name}”?` },
+  revokeBody: {
+    zh: '从配对注册表删除其指纹，立即生效；该客户端将回到待批准状态。',
+    en: 'Deletes its fingerprint from the pairing registry, effective immediately; the client returns to pending.',
+  },
+  revokeOk: { zh: '撤销', en: 'Revoke' },
   approve: { zh: '批准', en: 'Allow' },
   deny: { zh: '拒绝', en: 'Deny' },
   openConfirm: { zh: '弹窗处理', en: 'Open prompt window' },
@@ -306,15 +326,24 @@ let editing: string | null | false = false; // false=展示态；null=新建；�
 let prompts: PromptInfo[] = [];
 let gitModel: GitButtonsModel | null = null;
 
-/** 全局 tag / linkedInfo 去重视图（viper 无独立清单接口，从书签元数据聚合） */
+/** 全局 tag / linkedInfo 去重视图：从书签元数据聚合；`list` 只解析被
+ *  引用的条目，故 Settings 里新建/改名但尚未被引用的条目另由
+ *  knownTags/knownLinks 记忆（wire 无全局清单接口——被引用后即由
+ *  list 解析覆盖；删除成功时同步移除）。 */
+const knownTags = new Map<string, Tag>();
+const knownLinks = new Map<string, LinkedInfo>();
+
 function globalTags(): Tag[] {
   const seen = new Map<string, Tag>();
-  for (const b of all) for (const tag of b.tags) if (!seen.has(tag.id)) seen.set(tag.id, tag);
+  // 用未过滤缓存：搜索/状态筛选不应让管理列表或删除计数缩水
+  for (const b of model.bookmarks()) for (const tag of b.tags) if (!seen.has(tag.id)) seen.set(tag.id, tag);
+  for (const [id, tag] of knownTags) if (!seen.has(id)) seen.set(id, tag);
   return [...seen.values()];
 }
 function globalLinks(): LinkedInfo[] {
   const seen = new Map<string, LinkedInfo>();
-  for (const b of all) for (const l of b.linked_infos) if (!seen.has(l.id)) seen.set(l.id, l);
+  for (const b of model.bookmarks()) for (const l of b.linked_infos) if (!seen.has(l.id)) seen.set(l.id, l);
+  for (const [id, link] of knownLinks) if (!seen.has(id)) seen.set(id, link);
   return [...seen.values()];
 }
 
@@ -646,6 +675,33 @@ function colorOption(c: string, selected: boolean): HTMLOptionElement {
   return opt;
 }
 
+/** Catppuccin 14 色选色器：一排可点色块（选中加描边）。
+ *  原生 <select> 无法显示色块（option 子节点不渲染），故设置页用此控件。 */
+function colorPicker(initial: string, id?: string): { wrap: HTMLDivElement; value: () => string } {
+  let picked = (TAG_COLORS as readonly string[]).includes(initial) ? initial : 'mauve';
+  const wrap = el('div', 'palette');
+  if (id) wrap.id = id;
+  const btns: HTMLButtonElement[] = [];
+  const sync = (): void => {
+    for (const b of btns) b.classList.toggle('active', b.dataset.color === picked);
+  };
+  for (const c of TAG_COLORS) {
+    const b = el('button', 'swatch swatch-btn') as HTMLButtonElement;
+    b.type = 'button';
+    b.dataset.color = c;
+    b.title = c;
+    b.style.background = `var(--cat-${c})`;
+    b.addEventListener('click', () => {
+      picked = c;
+      sync();
+    });
+    btns.push(b);
+    wrap.append(b);
+  }
+  sync();
+  return { wrap, value: () => picked };
+}
+
 function renderEditForm(): void {
   const d = draft!;
   const box = $('#contents-edit');
@@ -798,13 +854,99 @@ function renderEditForm(): void {
   urlBox.append(urlAddWrap);
   box.append(kvBlock('urls', urlBox));
 
-  // accounts：viper 协议无账号编辑 op —— 只读展示 + 提示（stub）
+  // accounts：wave-1 账号 ops —— 用户名是句柄；密码懒 reveal/复制保持
+  // （get-accounts 按需取回），改密/删除/新建即写即生效（op 后整体刷新
+  // 并重入编辑态）。
   if (d.id) {
+    const bookmarkId = d.id;
+    /** 账号写成功后的刷新：重拉 list，重入编辑态展示最新账号。 */
+    const afterAccountWrite = async (pending: Promise<Response>): Promise<void> => {
+      const res = await pending;
+      if (isError(res)) {
+        $('#error').textContent = res.message;
+        return;
+      }
+      $('#error').textContent = '';
+      await model.init();
+      await enterEdit(bookmarkId);
+    };
+    const revealAccount = async (username: string): Promise<string> => {
+      const res = await client.getAccounts(bookmarkId);
+      if (res.result !== 'accounts') throw new Error('unavailable');
+      const acc = res.accounts.find((a) => a.username === username);
+      if (!acc) throw new Error('unavailable');
+      return acc.password;
+    };
     const accBox = el('div', 'box mono');
     if (d.accounts.length === 0) accBox.append(el('div', 'none', t('empty')));
-    for (const username of d.accounts) accBox.append(el('div', '', `user: ${username}`));
+    for (const username of d.accounts) {
+      const uRow = el('div', 'copy-row');
+      uRow.append(el('span', 'txt', `user: ${username}`), copyBtn(username));
+      const pRow = el('div', 'copy-row');
+      pRow.append(el('span', 'txt', 'pass: ••••••••'), copyBtn(() => revealAccount(username)));
+      const edit = ghostBtn('✎', '修改密码', () => {
+        // 行内改密：密码框（👁/⟳）+ ✓ → update-account（留空 = 不改）
+        pRow.innerHTML = '';
+        const grp = el('div', 'pw-group');
+        const input = el('input', 'input mono') as HTMLInputElement;
+        input.type = 'password';
+        input.placeholder = t('password');
+        grp.append(input);
+        const eye = ghostBtn('👁', '显示/隐藏', () => {});
+        pwEye(eye);
+        const gen = ghostBtn('⟳', '生成', () => {});
+        pwGen(gen);
+        grp.append(eye, gen);
+        const ok = ghostBtn('✓', t('save'), () => {
+          const pw = input.value;
+          if (!pw) return;
+          void afterAccountWrite(client.updateAccount(bookmarkId, username, pw));
+        });
+        pRow.append(grp, ok);
+        input.focus();
+      });
+      const del = ghostBtn('✕', '删除账号', () => {
+        void (async () => {
+          const ok = await confirmDialog({
+            title: T.delAccountTitle[lang](username),
+            body: T.delAccountBody[lang],
+            okLabel: t('delOk'),
+          });
+          if (!ok) return;
+          await afterAccountWrite(client.deleteAccount(bookmarkId, username));
+        })();
+      });
+      del.style.color = 'var(--danger)';
+      pRow.append(edit, del);
+      accBox.append(uRow, pRow);
+    }
+    // 新建账号行：用户名 + 密码（👁/⟳）+ ＋ → create-account
+    const addRow = el('div', 'frow edit-add');
+    const nu = el('input', 'input fixed-sm') as HTMLInputElement;
+    nu.id = 'add-acc-user';
+    nu.placeholder = t('username');
+    const grp = el('div', 'pw-group');
+    const np = el('input', 'input mono grow') as HTMLInputElement;
+    np.id = 'add-acc-pass';
+    np.type = 'password';
+    np.placeholder = t('password');
+    grp.append(np);
+    const eye = ghostBtn('👁', '显示/隐藏', () => {});
+    pwEye(eye);
+    const gen = ghostBtn('⟳', '生成', () => {});
+    pwGen(gen);
+    grp.append(eye, gen);
+    const add = el('button', 'btn btn-ghost btn-sm', '＋') as HTMLButtonElement;
+    add.id = 'add-acc-btn';
+    add.addEventListener('click', () => {
+      const username = nu.value.trim();
+      const pw = np.value;
+      if (!username || !pw) return;
+      void afterAccountWrite(client.createAccount(bookmarkId, username, pw));
+    });
+    addRow.append(nu, grp, add);
     const accWrap = el('div');
-    accWrap.append(accBox, el('div', 'none', t('accountsRoHint')));
+    accWrap.append(accBox, addRow, el('div', 'none', t('accountsRoHint')));
     box.append(kvBlock('Accounts', accWrap));
   }
 
@@ -1336,6 +1478,40 @@ function renderSettings(): void {
 
   g.append(divider());
 
+  // 自动归档天数（get/set-settings；0 = off）：get-settings 锁定可读，
+  // set-settings 是写——锁定时禁用整行。
+  const autoArchiveRow = numSetting(
+    t('autoArchive'),
+    0,
+    (v) => {
+      void client.setSettings(v).then((res) => {
+        if (isError(res)) {
+          showErr('general-err', res.message);
+          return;
+        }
+        const err = document.querySelector<HTMLElement>('#general-err');
+        if (err) err.hidden = true;
+      });
+    },
+    'set-auto-archive',
+    t('day'),
+  );
+  if (!model.writable()) {
+    autoArchiveRow
+      .querySelectorAll('input, button')
+      .forEach((x) => ((x as HTMLInputElement | HTMLButtonElement).disabled = true));
+  }
+  g.append(autoArchiveRow, errLine('general-err'));
+  // 初值异步回填（readable while locked）。
+  void client.getSettings().then((res) => {
+    if (res.result === 'settings') {
+      const input = document.querySelector<HTMLInputElement>('#set-auto-archive');
+      if (input) input.value = String(res.auto_archive_days);
+    }
+  });
+
+  g.append(divider());
+
   // 手动锁定：锁回核心，门控重新接管（unlocked 才有意义）
   const lockBtn = el('button', 'btn btn-ghost btn-sm', t('lockNow')) as HTMLButtonElement;
   lockBtn.id = 'lock-btn';
@@ -1351,19 +1527,61 @@ function renderSettings(): void {
   renderSettingsTags();
   renderSettingsLinks();
   renderSettingsBackup();
-  renderSettingsStub('#settings-clients', t('clientsStubHint'));
-  renderSettingsStub('#settings-audit', t('auditStubHint'));
+  void renderSettingsClients();
+  void renderSettingsAudit();
 }
 
-function renderSettingsStub(sel: string, hint: string): void {
-  const box = $(sel);
-  box.innerHTML = '';
-  box.append(el('div', 'none', hint));
+/** 区块内错误行（vipper errLine 模式）。 */
+function errLine(id: string): HTMLDivElement {
+  const err = el('div', 'err-text');
+  err.id = id;
+  err.hidden = true;
+  return err;
 }
 
+function showErr(id: string, message: string): void {
+  const err = document.querySelector<HTMLElement>(`#${id}`);
+  if (!err) return;
+  err.textContent = message;
+  err.hidden = false;
+}
+
+/** 标签管理（create-tag / update-tag / delete-tag；删除剥离引用） */
 function renderSettingsTags(): void {
   const box = $('#settings-tags');
   box.innerHTML = '';
+  const writable = model.writable();
+
+  // 添加行：名称 + Catppuccin 14 色选择 + ＋（core 分配 id）
+  box.append(el('div', 'sub-title', t('add')));
+  const addRow = el('div', 'gen-row');
+  const name = el('input', 'input') as HTMLInputElement;
+  name.id = 'new-tag-name';
+  name.placeholder = t('newTag');
+  const color = colorPicker('mauve', 'new-tag-color');
+  const add = el('button', 'btn btn-primary btn-sm', '＋') as HTMLButtonElement;
+  add.id = 'add-tag-btn';
+  add.disabled = !writable;
+  add.addEventListener('click', () =>
+    void (async () => {
+      const tagName = name.value.trim();
+      if (!tagName) return;
+      const res = await client.createTag(tagName, color.value());
+      if (res.result !== 'tag-created') {
+        showErr('tag-err', isError(res) ? res.message : 'create failed');
+        return;
+      }
+      // 未被引用的 tag 在 list 中不可见：记忆之（先建后选，见 globalTags）。
+      knownTags.set(res.id, { id: res.id, name: tagName, color: color.value() });
+      name.value = '';
+      document.querySelector<HTMLElement>('#tag-err')!.hidden = true;
+      renderSettingsTags();
+      renderFilterPops();
+    })(),
+  );
+  addRow.append(name, color.wrap, add);
+  box.append(addRow, errLine('tag-err'));
+
   box.append(el('div', 'sub-title', t('list')));
   const list = el('div', 'rlist');
   list.id = 'settings-tag-list';
@@ -1371,24 +1589,108 @@ function renderSettingsTags(): void {
   if (tags.length === 0) list.append(el('div', 'none', t('empty')));
   for (const tag of tags) {
     const rowEl = el('div', 'rlist-row');
-    rowEl.append(tagChip(tag));
+    const main = el('span', 'rlist-main');
+    // 色点 + chip（未知颜色回退中性）
+    const dot = el('span', 'swatch');
+    if ((TAG_COLORS as readonly string[]).includes(tag.color)) {
+      dot.style.background = `var(--cat-${tag.color})`;
+    }
+    main.append(dot, tagChip(tag));
+    rowEl.append(main);
     const actions = el('span', 'rlist-actions');
-    const edit = ghostBtn('✎', '编辑', () => {});
-    const del = ghostBtn('✕', '删除', () => {});
-    // viper-core 无独立 tag 管理接口：按钮禁用 + 提示（stub）
-    edit.disabled = true;
-    del.disabled = true;
+    const edit = ghostBtn('✎', '编辑', () => {
+      // 行内编辑：名称 + 颜色 + ✓（重命名全局查重排除自身）
+      rowEl.innerHTML = '';
+      rowEl.classList.add('rlist-edit');
+      const nameIn = el('input', 'input') as HTMLInputElement;
+      nameIn.value = tag.name;
+      nameIn.style.maxWidth = '100px';
+      const colorIn = colorPicker(tag.color || 'mauve');
+      const ok = ghostBtn('✓', t('save'), () =>
+        void (async () => {
+          const newName = nameIn.value.trim();
+          if (!newName) return;
+          const res = await client.updateTag(tag.id, newName, colorIn.value());
+          if (isError(res)) {
+            showErr('tag-err', res.message);
+            return;
+          }
+          const known = knownTags.get(tag.id);
+          if (known) knownTags.set(tag.id, { id: tag.id, name: newName, color: colorIn.value() });
+          await model.init(); // 刷新书签内嵌副本 + 各区块
+        })(),
+      );
+      rowEl.append(nameIn, colorIn.wrap, ok);
+      nameIn.focus();
+      nameIn.select();
+    });
+    edit.disabled = !writable;
+    const del = ghostBtn('✕', '删除', () => {
+      void (async () => {
+        // 删除剥离引用（wave-1 语义）：确认框展示受影响书签数
+        const n = countTagReferences(model.bookmarks(), tag.id);
+        const ok = await confirmDialog({
+          title: T.delTagTitle[lang](tag.name),
+          body: T.delTagBody[lang](n),
+          okLabel: t('delOk'),
+        });
+        if (!ok) return;
+        const res = await client.deleteTag(tag.id);
+        if (isError(res)) {
+          showErr('tag-err', res.message);
+          return;
+        }
+        knownTags.delete(tag.id);
+        await model.init();
+      })();
+    });
+    del.disabled = !writable;
     del.style.color = 'var(--danger)';
     actions.append(edit, del);
     rowEl.append(actions);
     list.append(rowEl);
   }
-  box.append(list, el('div', 'none', t('tagsStubHint')));
+  box.append(list);
 }
 
+/** 关联信息管理（create/update/delete-linked-info；删除剥离引用） */
 function renderSettingsLinks(): void {
   const box = $('#settings-links');
   box.innerHTML = '';
+  const writable = model.writable();
+
+  box.append(el('div', 'sub-title', t('add')));
+  const addRow = el('div', 'gen-row');
+  const name = el('input', 'input') as HTMLInputElement;
+  name.id = 'new-link-name';
+  name.placeholder = t('name');
+  name.style.maxWidth = '100px';
+  const value = el('input', 'input') as HTMLInputElement;
+  value.id = 'new-link-value';
+  value.placeholder = t('content');
+  const add = el('button', 'btn btn-primary btn-sm', '＋') as HTMLButtonElement;
+  add.id = 'add-link-btn';
+  add.disabled = !writable;
+  add.addEventListener('click', () =>
+    void (async () => {
+      const linkName = name.value.trim();
+      if (!linkName) return;
+      const res = await client.createLinkedInfo(linkName, value.value.trim());
+      if (res.result !== 'linked-info-created') {
+        showErr('link-err', isError(res) ? res.message : 'create failed');
+        return;
+      }
+      knownLinks.set(res.id, { id: res.id, name: linkName, value: value.value.trim() });
+      name.value = '';
+      value.value = '';
+      document.querySelector<HTMLElement>('#link-err')!.hidden = true;
+      renderSettingsLinks();
+      renderFilterPops();
+    })(),
+  );
+  addRow.append(name, value, add);
+  box.append(addRow, errLine('link-err'));
+
   box.append(el('div', 'sub-title', t('list')));
   const list = el('div', 'rlist');
   list.id = 'settings-link-list';
@@ -1399,9 +1701,154 @@ function renderSettingsLinks(): void {
     const main = el('span', 'rlist-main');
     main.append(el('span', '', l.name), el('span', 'sub mono', l.value));
     rowEl.append(main);
+    const actions = el('span', 'rlist-actions');
+    const edit = ghostBtn('✎', '编辑', () => {
+      rowEl.innerHTML = '';
+      rowEl.classList.add('rlist-edit');
+      const nameIn = el('input', 'input') as HTMLInputElement;
+      nameIn.value = l.name;
+      nameIn.style.maxWidth = '100px';
+      const valueIn = el('input', 'input') as HTMLInputElement;
+      valueIn.value = l.value;
+      const ok = ghostBtn('✓', t('save'), () =>
+        void (async () => {
+          const newName = nameIn.value.trim();
+          if (!newName) return;
+          const res = await client.updateLinkedInfo(l.id, newName, valueIn.value.trim());
+          if (isError(res)) {
+            showErr('link-err', res.message);
+            return;
+          }
+          const known = knownLinks.get(l.id);
+          if (known) knownLinks.set(l.id, { id: l.id, name: newName, value: valueIn.value.trim() });
+          await model.init();
+        })(),
+      );
+      rowEl.append(nameIn, valueIn, ok);
+      nameIn.focus();
+      nameIn.select();
+    });
+    edit.disabled = !writable;
+    const del = ghostBtn('✕', '删除', () => {
+      void (async () => {
+        const n = countLinkedInfoReferences(model.bookmarks(), l.id);
+        const ok = await confirmDialog({
+          title: T.delLinkTitle[lang](l.name),
+          body: T.delLinkBody[lang](n),
+          okLabel: t('delOk'),
+        });
+        if (!ok) return;
+        const res = await client.deleteLinkedInfo(l.id);
+        if (isError(res)) {
+          showErr('link-err', res.message);
+          return;
+        }
+        knownLinks.delete(l.id);
+        await model.init();
+      })();
+    });
+    del.disabled = !writable;
+    del.style.color = 'var(--danger)';
+    actions.append(edit, del);
+    rowEl.append(actions);
     list.append(rowEl);
   }
-  box.append(list, el('div', 'none', t('linksStubHint')));
+  box.append(list);
+}
+
+/** 已配对客户端（list-clients 任意状态可读；revoke 即撤；批准在 CLI 侧）
+ *  异步渲染带世代号：renderSettings 频繁重入时只有最后一次结果落到 DOM。 */
+let clientsRenderSeq = 0;
+async function renderSettingsClients(): Promise<void> {
+  const seq = ++clientsRenderSeq;
+  const res = await client.listClients();
+  if (seq !== clientsRenderSeq) return;
+  const box = $('#settings-clients');
+  box.innerHTML = '';
+  const list = el('div', 'rlist');
+  list.id = 'settings-client-list';
+  const clients = res.result === 'clients' ? res.clients : [];
+  if (clients.length === 0) list.append(el('div', 'none', t('empty')));
+  for (const c of clients) {
+    const rowEl = el('div', 'rlist-row');
+    const main = el('span', 'rlist-main');
+    main.append(
+      el('span', '', c.name),
+      el(
+        'span',
+        'sub mono',
+        `${abbrevFingerprint(c.fingerprint)} · ${c.state}${c.capability ? ` · ${c.capability}` : ''}`,
+      ),
+    );
+    rowEl.append(main);
+    const actions = el('span', 'rlist-actions');
+    const revoke = ghostBtn('✕', '撤销', () => {
+      void (async () => {
+        const ok = await confirmDialog({
+          title: T.revokeTitle[lang](c.name),
+          body: T.revokeBody[lang],
+          okLabel: t('revokeOk'),
+        });
+        if (!ok) return;
+        const res = await client.revokeClient(c.fingerprint);
+        if (isError(res)) {
+          $('#error').textContent = res.message;
+          return;
+        }
+        await renderSettingsClients();
+      })();
+    });
+    revoke.style.color = 'var(--danger)';
+    actions.append(revoke);
+    rowEl.append(actions);
+    list.append(rowEl);
+  }
+  box.append(list, el('div', 'none', t('clientsCliHint')));
+}
+
+/** 审计日志（read-audit 任意状态可读；上限选择 + 手动刷新；最新在前）
+ *  与客户端表同样带世代号，避免并发渲染叠行。 */
+let auditLimit = 200;
+let auditRenderSeq = 0;
+
+async function renderSettingsAudit(): Promise<void> {
+  const seq = ++auditRenderSeq;
+  const res = await client.readAudit(auditLimit);
+  if (seq !== auditRenderSeq) return;
+  const box = $('#settings-audit');
+  box.innerHTML = '';
+  const controls = el('div', 'gen-row');
+  controls.append(
+    segOf(['50', '200', '1000'], String(auditLimit), (v) => {
+      auditLimit = Number(v);
+      void renderSettingsAudit();
+    }, 'audit-limit-seg'),
+    ghostBtn('⟳', t('refresh'), () => void renderSettingsAudit()),
+  );
+  box.append(controls);
+
+  const list = el('div', 'rlist');
+  list.id = 'settings-audit-list';
+  box.append(list);
+  if (res.result !== 'audit') {
+    list.append(el('div', 'none', isError(res) ? res.message : t('auditEmpty')));
+    return;
+  }
+  const rows = auditRows(res.entries);
+  if (rows.length === 0) list.append(el('div', 'none', t('auditEmpty')));
+  for (const r of rows) {
+    const rowEl = el('div', 'rlist-row');
+    const main = el('span', 'rlist-main');
+    const result = el('span', 'audit-result', r.result);
+    result.style.color = r.ok ? 'var(--success)' : 'var(--danger)';
+    main.append(
+      el('span', 'sub mono', r.time),
+      el('span', '', `${r.client} → ${r.reference}`),
+      result,
+    );
+    rowEl.append(main);
+    list.append(rowEl);
+  }
 }
 
 // ---- backup（viper 明文备份面板，套 vipper Settings 布局） ----

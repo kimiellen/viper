@@ -105,6 +105,40 @@ export type Request =
   | { op: 'delete-record'; bookmark_id: string; name: string }
   /** 三态开关 (story 15): ⛔ / 🔔 / ✅ per client-fingerprint whitelist. */
   | { op: 'set-socket-exposure'; bookmark_id: string; name: string; exposure: SocketExposure }
+  // ── Vault settings + audit (wave-1 core ops; mirrors wire.rs) ────────
+  /** Read the vault settings (自动归档 threshold in days, 0 = off).
+   *  Plaintext metadata: readable while locked; `full` capability only. */
+  | { op: 'get-settings' }
+  /** Replace the vault settings. A vault write: unlocked only. */
+  | { op: 'set-settings'; auto_archive_days: number }
+  /** Read the rolling audit log: the last `limit` entries, NEWEST FIRST.
+   *  A per-device security record — readable in any vault state. */
+  | { op: 'read-audit'; limit: number }
+  // ── Tag / linkedInfo CRUD (management tables; wave-1). Global tables;
+  // bookmarks reference them by id. All are management ops: `full`
+  // capability, unlocked vault. NAMES are globally unique (`duplicate`;
+  // renames exclude the entry itself). ──────────────────────────────────
+  /** Create a global tag; the core assigns the id. */
+  | { op: 'create-tag'; name: string; color: string }
+  /** Replace a tag's name/color in full. */
+  | { op: 'update-tag'; id: string; name: string; color: string }
+  /** Delete a tag, STRIPPING its references from every bookmark. */
+  | { op: 'delete-tag'; id: string }
+  /** Create a global linked info; the core assigns the id. */
+  | { op: 'create-linked-info'; name: string; value: string }
+  /** Replace a linked info's name/value in full. */
+  | { op: 'update-linked-info'; id: string; name: string; value: string }
+  /** Delete a linked info, stripping its references from every bookmark. */
+  | { op: 'delete-linked-info'; id: string }
+  // ── Account CRUD (wave-1). The USERNAME is the per-bookmark handle.
+  // Passwords arrive as plaintext over the encrypted channel; the core
+  // re-encrypts on every write (fresh nonce). Unlocked vault only. ──────
+  /** Add a login account; `duplicate` when the username exists. */
+  | { op: 'create-account'; bookmark_id: string; username: string; password: string }
+  /** Replace an account's password, addressed by username. */
+  | { op: 'update-account'; bookmark_id: string; username: string; password: string }
+  /** Remove an account, addressed by username. */
+  | { op: 'delete-account'; bookmark_id: string; username: string }
   /** `git init -b main` in the data dir (spec story 32; `full` only). */
   | { op: 'git-init' }
   /** `git remote add origin <remote>` (settings-page remote address). */
@@ -315,6 +349,15 @@ export type Response =
   | { result: 'exported'; json: string; exported_at: number }
   /** `pending-prompts` response: undecided 🔔 prompts. */
   | { result: 'prompts'; prompts: PromptInfo[] }
+  /** `get-settings` response: the vault settings (自动归档 threshold in
+   *  days, 0 = off). */
+  | { result: 'settings'; auto_archive_days: number }
+  /** `read-audit` response: the last `limit` audit entries, newest first. */
+  | { result: 'audit'; entries: AuditEntryInfo[] }
+  /** `create-tag` succeeded; the new global tag's id. */
+  | { result: 'tag-created'; id: string }
+  /** `create-linked-info` succeeded; the new global linked info's id. */
+  | { result: 'linked-info-created'; id: string }
   | { result: 'error'; code: ErrorCode; message: string };
 
 /** A decrypted login credential as served by `accounts` (plaintext over
@@ -322,6 +365,24 @@ export type Response =
 export interface AccountCredentials {
   username: string;
   password: string;
+}
+
+/**
+ * One audit-log entry as served by `audit` (mirrors wire.rs
+ * `AuditEntryInfo`): who read what, when, and how it ended — denials
+ * included (spec story 25).
+ */
+export interface AuditEntryInfo {
+  /** Epoch milliseconds. */
+  time: number;
+  /** Client fingerprint (pairing handle); `$core` for the daemon's own
+   *  entries (e.g. 自动归档 runs). */
+  client: string;
+  /** 条目引用 (`<bookmark-id>/<record-name>`), or a `$`-prefixed core
+   *  action (`$export`, `$import`, `$auto-archive`, …). */
+  reference: string;
+  /** Outcome: `ok` or a kebab-case error code / action result. */
+  result: string;
 }
 
 /** Handshake frames (plaintext, before the session key exists). */

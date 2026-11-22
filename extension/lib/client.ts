@@ -175,6 +175,77 @@ export class ViperClient {
     });
   }
 
+  // ── Vault settings + audit (wave-1 core ops). get-settings/read-audit
+  // are readable in any vault state; set-settings is a vault write. ────
+
+  /** The vault settings (自动归档 threshold in days, 0 = off). */
+  getSettings(): Promise<Response> {
+    return this.channel.call({ op: 'get-settings' });
+  }
+
+  /** Replace the vault settings (unlocked only). */
+  setSettings(autoArchiveDays: number): Promise<Response> {
+    return this.channel.call({ op: 'set-settings', auto_archive_days: autoArchiveDays });
+  }
+
+  /** The rolling audit log: last `limit` entries, newest first (spec
+   *  stories 25–26; readable in any vault state). */
+  readAudit(limit: number): Promise<Response> {
+    return this.channel.call({ op: 'read-audit', limit });
+  }
+
+  // ── Tag / linkedInfo CRUD (management tables; wave-1). Deleting
+  // STRIPS the references from every bookmark (documented wave-1 choice;
+  // vipper instead rejects deleting a referenced tag). ─────────────────
+
+  /** Create a global tag; the core assigns the id (tag-created). */
+  createTag(name: string, color: string): Promise<Response> {
+    return this.channel.call({ op: 'create-tag', name, color });
+  }
+
+  /** Replace a tag's name/color (rename re-checks global uniqueness). */
+  updateTag(id: string, name: string, color: string): Promise<Response> {
+    return this.channel.call({ op: 'update-tag', id, name, color });
+  }
+
+  /** Delete a tag, stripping its references from every bookmark. */
+  deleteTag(id: string): Promise<Response> {
+    return this.channel.call({ op: 'delete-tag', id });
+  }
+
+  /** Create a global linked info; the core assigns the id. */
+  createLinkedInfo(name: string, value: string): Promise<Response> {
+    return this.channel.call({ op: 'create-linked-info', name, value });
+  }
+
+  /** Replace a linked info's name/value (rename re-checks uniqueness). */
+  updateLinkedInfo(id: string, name: string, value: string): Promise<Response> {
+    return this.channel.call({ op: 'update-linked-info', id, name, value });
+  }
+
+  /** Delete a linked info, stripping its references from every bookmark. */
+  deleteLinkedInfo(id: string): Promise<Response> {
+    return this.channel.call({ op: 'delete-linked-info', id });
+  }
+
+  // ── Account CRUD (wave-1). The username is the per-bookmark handle;
+  // passwords travel as plaintext over the encrypted channel. ──────────
+
+  /** Add a login account (`duplicate` when the username exists). */
+  createAccount(bookmarkId: string, username: string, password: string): Promise<Response> {
+    return this.channel.call({ op: 'create-account', bookmark_id: bookmarkId, username, password });
+  }
+
+  /** Replace an account's password (re-encrypted with a fresh nonce). */
+  updateAccount(bookmarkId: string, username: string, password: string): Promise<Response> {
+    return this.channel.call({ op: 'update-account', bookmark_id: bookmarkId, username, password });
+  }
+
+  /** Remove an account, addressed by username. */
+  deleteAccount(bookmarkId: string, username: string): Promise<Response> {
+    return this.channel.call({ op: 'delete-account', bookmark_id: bookmarkId, username });
+  }
+
   /** Manual git sync (ADR-0002): thin wrappers, no policy. */
 
   gitInit(): Promise<Response> {
