@@ -37,6 +37,10 @@ pub struct Vault {
     pub tags: Vec<Tag>,
     #[serde(rename = "linkedInfos")]
     pub linked_infos: Vec<LinkedInfo>,
+    /// Free-form settings map. `default` keeps vaults written before the
+    /// map existed (and third-party writers) loadable instead of tripping
+    /// iron rule 1.
+    #[serde(default)]
     pub settings: serde_json::Map<String, serde_json::Value>,
 }
 

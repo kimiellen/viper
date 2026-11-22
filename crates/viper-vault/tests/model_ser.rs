@@ -289,6 +289,29 @@ fn socket_exposure_defaults_to_deny_and_serializes_as_three_state() {
     assert_eq!(json["socketExposure"]["clients"][0], "fp-abc");
 }
 
+/// Vaults written before the `settings` map existed (and third-party
+/// writers) must still load: the field defaults to an empty map instead of
+/// tripping iron rule 1.
+#[test]
+fn parse_accepts_a_vault_without_settings() {
+    let (vault, _key) = test_vault();
+    let json = ser::serialize(&vault).unwrap();
+    let mut lines: Vec<&str> = json.lines().collect();
+    let idx = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("\"settings\""))
+        .expect("serialized vault carries a settings key");
+    lines.remove(idx);
+    // Drop the comma the removed field left on the previous line.
+    if idx > 0 {
+        lines[idx - 1] = lines[idx - 1].trim_end_matches(',');
+    }
+    let stripped = lines.join("\n");
+    assert!(!stripped.contains("settings"));
+    let parsed = ser::parse(&stripped).expect("missing settings defaults to empty");
+    assert!(parsed.settings.is_empty());
+}
+
 #[test]
 fn parse_rejects_garbage_and_conflict_markers() {
     // Iron rule 1 (DESIGN.md §6.3): parse failure must surface as an error,
