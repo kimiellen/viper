@@ -1,55 +1,20 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <title>viper settings</title>
     <style>
-      body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 40rem; }
-      fieldset { border: 1px solid #ccc; border-radius: 6px; padding: 1rem; }
-      legend { font-weight: 600; }
-      label { display: block; margin-bottom: 0.5rem; }
-      input[type='text'] { width: 100%; box-sizing: border-box; }
-      button { margin: 0.25rem 0.25rem 0.25rem 0; }
-      button:disabled { opacity: 0.5; cursor: not-allowed; }
-      #git-error { color: #b00020; white-space: pre-wrap; }
-      #git-output { background: #111; color: #eee; padding: 0.75rem; border-radius: 6px; white-space: pre-wrap; }
-      .hint { color: #666; font-size: 0.85rem; }
+      body { padding: var(--space-8); max-width: 46rem; overflow: auto; }
+      h1 { margin: 0 0 var(--space-4); font-size: var(--text-2xl); font-weight: var(--weight-semibold); }
+      .hint { color: var(--fg-muted); font-size: var(--text-sm); margin: 0; }
     </style>
   </head>
   <body>
-    <h1>viper settings</h1>
-
-    <!--
-      Manual git sync (ADR-0002, spec stories 31–35): every button is a
-      thin wrapper around one git command executed by the core in the
-      data directory. No automation anywhere; git is entirely optional.
-    -->
-    <fieldset>
-      <legend>Git sync (fully manual)</legend>
-      <p class="hint">
-        Git is optional — the vault works fully without it. viper never
-        commits, pulls, pushes, or merges on its own; divergence and
-        conflicts are yours to resolve.
-      </p>
-
-      <button id="git-init-btn" type="button">初始化本地仓库 (git init -b main)</button>
-
-      <label for="git-remote">Remote address (git remote add origin …)</label>
-      <input id="git-remote" type="text" placeholder="git@gitea.local:me/vault.git" />
-      <button id="git-save-remote-btn" type="button">Save remote</button>
-
-      <hr />
-
-      <label for="git-commit-message">Commit message</label>
-      <input id="git-commit-message" type="text" placeholder="add gmail entry" />
-      <button id="git-commit-btn" type="button">本地提交</button>
-      <button id="git-pull-btn" type="button">拉取 (git pull)</button>
-      <button id="git-push-btn" type="button">推送 (git push)</button>
-
-      <p id="git-error" role="alert"></p>
-      <pre id="git-output" aria-live="polite"></pre>
-    </fieldset>
-
+    <h1>viper 设置</h1>
+    <p class="hint">
+      所有设置（语言、配色、生成器与 git 三按钮）都在 wui 的
+      Settings → 常规 中（Alt+. 打开 wui）。本页不再保留任何 git 设置。
+    </p>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

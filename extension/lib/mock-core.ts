@@ -24,8 +24,20 @@ interface QueuedGet {
   resolve: (response: Response) => void;
 }
 
-interface MockRecord {
+/** One entry in the mock pairing registry (wire.rs ClientInfo). */
+interface MockClient {
+  fingerprint: string;
   name: string;
+  state: 'pending' | 'approved';
+  /** Derived by the core on approval: shim identity → `full`,
+   *  anything else → `get-exposed` (ADR-0003). */
+  capability?: 'full' | 'get-exposed';
+}
+
+/** The shim's dedicated identity fingerprint in the mock registry. */
+const SHIM_FINGERPRINT = 'shim';
+
+interface MockRecord {  name: string;
   template: 'note' | 'secret' | 'ssh-key';
   /** The served payload: note content / secret content / ssh private key. */
   content: string;
@@ -79,12 +91,20 @@ export class MockCore {
   private password: string | null = null;
   private bookmarks: MockBookmark[] = [];
   private paired: boolean;
+  /** Pairing registry (`list-clients`); the shim entry mirrors `paired`. */
+  private clients: MockClient[];
   private nextId = 1;
   private nextTagId = 1;
   private now = 1_700_000_000_000;
   /** Manual git sync state (ADR-0002): mirrors what `.git` + remote config mean. */
   private gitInitialized = false;
   private gitRemote: string | null = null;
+  /** Working-tree + sync state behind `git-sync-status` (test hook:
+   *  `setGitState`). Maintained by the mock ops: commit clears dirty and
+   *  adds one ahead commit; push resets ahead; pull resets behind. */
+  private gitDirty = false;
+  private gitAhead = 0;
+  private gitBehind = 0;
   /** 🔔 prompts raised by simulated get-exposed fetches (ticket 07);
    *  wiped on lock, as in the real core. */
   private prompts: MockPrompt[] = [];
@@ -94,11 +114,28 @@ export class MockCore {
   private tokens = new Map<string, number>();
   /** Token TTL (default 8h; overridable in tests). */
   tokenTtlMs = 8 * 3600 * 1000;
+  // ── Wave-1 B-class state (mirrors the core's management tables) ─────
+  /** Global tag table; bookmarks reference tags by id. */
+  private globalTagTable: Array<{ id: string; name: string; color: string }> = [];
+  /** Global linked-info table; same id-reference semantics. */
+  private globalLinkTable: Array<{ id: string; name: string; value: string }> = [];
+  /** Vault settings (自动归档 threshold in days, 0 = off). */
+  private autoArchiveDays = 0;
+  /** Rolling audit log, oldest first (read-audit serves newest first). */
+  private auditLog: Array<{ time: number; client: string; reference: string; result: string }> = [];
   /** Every request received, in order (tests assert button → message). */
   readonly requests: Request[] = [];
 
   constructor(opts: { paired?: boolean; vault?: { password: string } } = {}) {
     this.paired = opts.paired ?? false;
+    this.clients = [
+      {
+        fingerprint: SHIM_FINGERPRINT,
+        name: 'viper extension shim',
+        state: this.paired ? 'approved' : 'pending',
+        ...(this.paired ? { capability: 'full' as const } : {}),
+      },
+    ];
     if (opts.vault) {
       this.state = 'locked';
       this.password = opts.vault.password;
@@ -115,11 +152,38 @@ export class MockCore {
   /** The out-of-band deploy step (`viper-cli pairing approve <fp>`). */
   approveShimOutOfBand(): void {
     this.paired = true;
+    const shim = this.clients.find((c) => c.fingerprint === SHIM_FINGERPRINT);
+    if (shim) {
+      shim.state = 'approved';
+      shim.capability = 'full';
+    }
+  }
+
+  /** Test hook: a local cli client registered, awaiting approval. */
+  registerPendingClient(fingerprint: string, name: string): void {
+    this.clients.push({ fingerprint, name, state: 'pending' });
   }
 
   /** Test hook: advance the mock clock (token TTL expiry, spec story 23). */
   advanceTime(ms: number): void {
     this.now += ms;
+  }
+
+  /** Test hook: set the git state the mock reports (repo, remote, dirty
+   *  tree, ahead/behind counts) as `git init`/commits/fetches by hand
+   *  would leave it. */
+  setGitState(state: {
+    initialized?: boolean;
+    remote?: string | null;
+    dirty?: boolean;
+    ahead?: number;
+    behind?: number;
+  }): void {
+    if (state.initialized !== undefined) this.gitInitialized = state.initialized;
+    if (state.remote !== undefined) this.gitRemote = state.remote;
+    if (state.dirty !== undefined) this.gitDirty = state.dirty;
+    if (state.ahead !== undefined) this.gitAhead = state.ahead;
+    if (state.behind !== undefined) this.gitBehind = state.behind;
   }
 
   /**
@@ -148,10 +212,12 @@ export class MockCore {
     const bookmark = this.bookmarks.find((b) => b.bookmark_id === reference.slice(0, slash));
     const record = bookmark?.records.find((r) => r.name === reference.slice(slash + 1));
     if (!bookmark || !record) {
+      this.audit(client, reference, 'not-found');
       resolve({ result: 'error', code: 'not-found', message: 'no such 条目引用' });
       return;
     }
     if (record.template === 'note') {
+      this.audit(client, reference, 'denied');
       resolve({
         result: 'error',
         code: 'denied',
@@ -162,6 +228,7 @@ export class MockCore {
     const tokenKey = `${client}\n${reference}`;
     const expiry = this.tokens.get(tokenKey);
     if (expiry !== undefined && expiry > this.now) {
+      this.audit(client, reference, 'ok');
       resolve({ result: 'secret', reference, content: record.content });
       return;
     }
@@ -169,6 +236,7 @@ export class MockCore {
     const exposure = record.socketExposure ?? { mode: 'deny' as const, clients: [] };
     switch (exposure.mode) {
       case 'deny':
+        this.audit(client, reference, 'denied');
         resolve({
           result: 'error',
           code: 'denied',
@@ -177,6 +245,7 @@ export class MockCore {
         return;
       case 'allow':
         if (!(exposure.clients ?? []).includes(client)) {
+          this.audit(client, reference, 'denied');
           resolve({
             result: 'error',
             code: 'denied',
@@ -185,6 +254,7 @@ export class MockCore {
           return;
         }
         this.tokens.set(tokenKey, this.now + this.tokenTtlMs);
+        this.audit(client, reference, 'ok');
         resolve({ result: 'secret', reference, content: record.content });
         return;
       case 'ask': {
@@ -215,6 +285,11 @@ export class MockCore {
 
   private newId(): string {
     return `00000000-0000-4000-8000-${String(this.nextId++).padStart(12, '0')}`;
+  }
+
+  /** Append an audit entry (who read what, when, outcome — denials too). */
+  private audit(client: string, reference: string, result: string): void {
+    this.auditLog.push({ time: ++this.now, client, reference, result });
   }
 
   private lockedOrNoVault(): Response | null {
@@ -269,10 +344,18 @@ export class MockCore {
 
   private handle(request: Request): Response {
     this.requests.push(request);
+    // Pairing administration is accepted from ANY same-UID local client,
+    // regardless of pairing state (wire.rs Request::ListClients docs).
+    if (request.op === 'list-clients') {
+      return {
+        result: 'clients',
+        clients: this.clients.map((c) => ({ ...c })),
+      };
+    }
     if (!this.paired) {
       if (request.op === 'approve-client') {
         // First-run bootstrap: approval while zero clients are approved.
-        this.paired = true;
+        this.approveShimOutOfBand();
         return { result: 'ok' };
       }
       return {
@@ -282,6 +365,34 @@ export class MockCore {
       };
     }
     switch (request.op) {
+      case 'approve-client': {
+        const client = this.clients.find((c) => c.fingerprint === request.fingerprint);
+        if (!client) {
+          return {
+            result: 'error',
+            code: 'not-found',
+            message: `no registered client ${request.fingerprint}`,
+          };
+        }
+        client.state = 'approved';
+        // The capability is derived, never claimed (ADR-0003).
+        client.capability = client.fingerprint === SHIM_FINGERPRINT ? 'full' : 'get-exposed';
+        if (client.fingerprint === SHIM_FINGERPRINT) this.paired = true;
+        return { result: 'ok' };
+      }
+      case 'revoke-client': {
+        const before = this.clients.length;
+        this.clients = this.clients.filter((c) => c.fingerprint !== request.fingerprint);
+        if (this.clients.length === before) {
+          return {
+            result: 'error',
+            code: 'not-found',
+            message: `no registered client ${request.fingerprint}`,
+          };
+        }
+        if (request.fingerprint === SHIM_FINGERPRINT) this.paired = false;
+        return { result: 'ok' };
+      }
       case 'status':
         return { result: 'status', state: this.state };
       case 'create':
@@ -351,8 +462,10 @@ export class MockCore {
         );
         for (const resolve of waiters) {
           if (request.allow && record) {
+            this.audit(prompt.info.client, prompt.info.reference, 'ok');
             resolve({ result: 'secret', reference: prompt.info.reference, content: record.content });
           } else {
+            this.audit(prompt.info.client, prompt.info.reference, 'denied');
             resolve({
               result: 'error',
               code: 'denied',
@@ -363,6 +476,21 @@ export class MockCore {
         // The decision is consumed (approvals live on as tokens; a denial
         // means the next fetch raises a FRESH prompt — 逐次批准).
         this.prompts = this.prompts.filter((p) => p !== prompt);
+        return { result: 'ok' };
+      }
+      case 'touch': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return {
+            result: 'error',
+            code: 'not-found',
+            message: `no bookmark with id ${request.bookmark_id}`,
+          };
+        }
+        // Usage signal, not a content edit: updatedAt deliberately untouched.
+        bookmark.last_used_at = this.now;
         return { result: 'ok' };
       }
       case 'list':
@@ -425,8 +553,11 @@ export class MockCore {
           (r) => r.name === request.reference.slice(slash + 1),
         );
         if (!bookmark || !record) {
+          this.audit(SHIM_FINGERPRINT, request.reference, 'not-found');
           return { result: 'error', code: 'not-found', message: 'no such 条目引用' };
         }
+        // Secret reads are audited (spec story 25).
+        this.audit(SHIM_FINGERPRINT, request.reference, 'ok');
         return { result: 'secret', reference: request.reference, content: record.content };
       }
       case 'create-bookmark': {
@@ -598,8 +729,209 @@ export class MockCore {
         bookmark.updated_at = ++this.now;
         return { result: 'ok' };
       }
+      // ── Vault settings + audit (wave-1). get-settings/read-audit are
+      // readable in ANY vault state (plaintext metadata / per-device
+      // security record); set-settings is a write (unlocked only). ─────
+      case 'get-settings':
+        if (this.state === 'no-vault') {
+          return { result: 'error', code: 'no-vault', message: 'no vault exists; create one first' };
+        }
+        return { result: 'settings', auto_archive_days: this.autoArchiveDays };
+      case 'set-settings': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        this.autoArchiveDays = request.auto_archive_days;
+        return { result: 'ok' };
+      }
+      case 'read-audit':
+        return {
+          result: 'audit',
+          entries: [...this.auditLog]
+            .reverse()
+            .slice(0, request.limit)
+            .map((e) => ({ ...e })),
+        };
+      // ── Tag / linkedInfo CRUD (management tables; wave-1). Names are
+      // globally unique; delete STRIPS the id from every bookmark. ──────
+      case 'create-tag': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        if (!request.name) {
+          return { result: 'error', code: 'invalid-request', message: 'tag name must be non-empty' };
+        }
+        if (this.globalTagTable.some((t) => t.name === request.name)) {
+          return { result: 'error', code: 'duplicate', message: `tag "${request.name}" already exists` };
+        }
+        const id = `tag-${this.nextTagId++}`;
+        this.globalTagTable.push({ id, name: request.name, color: request.color });
+        return { result: 'tag-created', id };
+      }
+      case 'update-tag': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        if (!request.name) {
+          return { result: 'error', code: 'invalid-request', message: 'tag name must be non-empty' };
+        }
+        if (this.globalTagTable.some((t) => t.name === request.name && t.id !== request.id)) {
+          return { result: 'error', code: 'duplicate', message: `tag "${request.name}" already exists` };
+        }
+        const tag = this.globalTagTable.find((t) => t.id === request.id);
+        if (!tag) {
+          return { result: 'error', code: 'not-found', message: `no tag with id ${request.id}` };
+        }
+        tag.name = request.name;
+        tag.color = request.color;
+        // Bookmarks embed resolved copies in the mock: propagate the edit.
+        for (const b of this.bookmarks) {
+          for (const t of b.tags) {
+            if (t.id === request.id) {
+              t.name = request.name;
+              t.color = request.color;
+            }
+          }
+        }
+        return { result: 'ok' };
+      }
+      case 'delete-tag': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const before = this.globalTagTable.length;
+        this.globalTagTable = this.globalTagTable.filter((t) => t.id !== request.id);
+        if (this.globalTagTable.length === before) {
+          return { result: 'error', code: 'not-found', message: `no tag with id ${request.id}` };
+        }
+        // Strip the references from every bookmark (documented wave-1
+        // choice; vipper instead rejects deleting a referenced tag).
+        for (const b of this.bookmarks) b.tags = b.tags.filter((t) => t.id !== request.id);
+        return { result: 'ok' };
+      }
+      case 'create-linked-info': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        if (!request.name) {
+          return { result: 'error', code: 'invalid-request', message: 'linkedInfo name must be non-empty' };
+        }
+        if (this.globalLinkTable.some((l) => l.name === request.name)) {
+          return { result: 'error', code: 'duplicate', message: `linkedInfo "${request.name}" already exists` };
+        }
+        const id = `li-${this.nextTagId++}`;
+        this.globalLinkTable.push({ id, name: request.name, value: request.value });
+        return { result: 'linked-info-created', id };
+      }
+      case 'update-linked-info': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        if (!request.name) {
+          return { result: 'error', code: 'invalid-request', message: 'linkedInfo name must be non-empty' };
+        }
+        if (this.globalLinkTable.some((l) => l.name === request.name && l.id !== request.id)) {
+          return { result: 'error', code: 'duplicate', message: `linkedInfo "${request.name}" already exists` };
+        }
+        const info = this.globalLinkTable.find((l) => l.id === request.id);
+        if (!info) {
+          return { result: 'error', code: 'not-found', message: `no linkedInfo with id ${request.id}` };
+        }
+        info.name = request.name;
+        info.value = request.value;
+        for (const b of this.bookmarks) {
+          for (const l of b.linked_infos) {
+            if (l.id === request.id) {
+              l.name = request.name;
+              l.value = request.value;
+            }
+          }
+        }
+        return { result: 'ok' };
+      }
+      case 'delete-linked-info': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const before = this.globalLinkTable.length;
+        this.globalLinkTable = this.globalLinkTable.filter((l) => l.id !== request.id);
+        if (this.globalLinkTable.length === before) {
+          return { result: 'error', code: 'not-found', message: `no linkedInfo with id ${request.id}` };
+        }
+        for (const b of this.bookmarks) {
+          b.linked_infos = b.linked_infos.filter((l) => l.id !== request.id);
+        }
+        return { result: 'ok' };
+      }
+      // ── Account CRUD (wave-1): username is the per-bookmark handle. ──
+      case 'create-account': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        if (!request.username || !request.password) {
+          return { result: 'error', code: 'invalid-request', message: 'username and password must be non-empty' };
+        }
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        if (bookmark.accounts.includes(request.username)) {
+          return { result: 'error', code: 'duplicate', message: `account "${request.username}" already exists` };
+        }
+        bookmark.accounts.push(request.username);
+        bookmark.passwords[request.username] = request.password;
+        bookmark.updated_at = ++this.now;
+        return { result: 'ok' };
+      }
+      case 'update-account': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        if (!request.username || !request.password) {
+          return { result: 'error', code: 'invalid-request', message: 'username and password must be non-empty' };
+        }
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        if (!bookmark.accounts.includes(request.username)) {
+          return { result: 'error', code: 'not-found', message: `no account "${request.username}"` };
+        }
+        bookmark.passwords[request.username] = request.password;
+        bookmark.updated_at = ++this.now;
+        return { result: 'ok' };
+      }
+      case 'delete-account': {
+        const blocked = this.lockedOrNoVault();
+        if (blocked) return blocked;
+        const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
+        if (!bookmark) {
+          return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        if (!bookmark.accounts.includes(request.username)) {
+          return { result: 'error', code: 'not-found', message: `no account "${request.username}"` };
+        }
+        bookmark.accounts = bookmark.accounts.filter((u) => u !== request.username);
+        delete bookmark.passwords[request.username];
+        bookmark.updated_at = ++this.now;
+        return { result: 'ok' };
+      }
       case 'git-status':
         return { result: 'git-status', initialized: this.gitInitialized, remote: this.gitRemote };
+      case 'git-sync-status':
+        // Local-only state (porcelain + rev-list in the real core).
+        return {
+          result: 'git-sync-status',
+          initialized: this.gitInitialized,
+          remote_configured: this.gitRemote !== null,
+          dirty: this.gitDirty,
+          ahead: this.gitAhead,
+          behind: this.gitBehind,
+        };
+      case 'git-fetch':
+        // Read-only network op (ADR-0002 修正): succeeds silently when a
+        // remote is configured, raw failure otherwise.
+        if (!this.gitRemote) {
+          return {
+            result: 'git-output',
+            command: 'git fetch',
+            exit_code: 128,
+            stdout: '',
+            stderr: 'fatal: no remote configured\n',
+          };
+        }
+        return { result: 'git-output', command: 'git fetch', exit_code: 0, stdout: '', stderr: '' };
       case 'git-init':
         this.gitInitialized = true;
         return {
@@ -644,6 +976,8 @@ export class MockCore {
             stderr: 'fatal: not a git repository\n',
           };
         }
+        this.gitDirty = false;
+        if (this.gitRemote) this.gitAhead += 1;
         return {
           result: 'git-output',
           command: `git add -A && git commit -m ${request.message}`,
@@ -652,10 +986,16 @@ export class MockCore {
           stderr: '',
         };
       }
-      case 'git-pull':
-        return this.mockSync('git pull');
-      case 'git-push':
-        return this.mockSync('git push');
+      case 'git-pull': {
+        const res = this.mockSync('git pull');
+        if (res.result === 'git-output' && res.exit_code === 0) this.gitBehind = 0;
+        return res;
+      }
+      case 'git-push': {
+        const res = this.mockSync('git push');
+        if (res.result === 'git-output' && res.exit_code === 0) this.gitAhead = 0;
+        return res;
+      }
       // ── Autofill & save interception (spec stories 13, 17; ticket 08) ──
       case 'get-accounts': {
         if (this.state === 'locked') {
@@ -669,7 +1009,13 @@ export class MockCore {
         if (blocked) return blocked;
         const bookmark = this.bookmarks.find((b) => b.bookmark_id === request.bookmark_id);
         if (!bookmark) {
+          this.audit(SHIM_FINGERPRINT, `${request.bookmark_id}/accounts`, 'not-found');
           return { result: 'error', code: 'not-found', message: 'no such bookmark' };
+        }
+        // Audited per account, like `get` (spec story 25); the reference
+        // is `<bookmark-id>/<username>` — the username is the handle.
+        for (const username of bookmark.accounts) {
+          this.audit(SHIM_FINGERPRINT, `${bookmark.bookmark_id}/${username}`, 'ok');
         }
         return {
           result: 'accounts',
@@ -799,6 +1145,7 @@ export class MockCore {
           linkedInfos: this.globalLinkedInfos(),
           settings: {},
         };
+        this.audit(SHIM_FINGERPRINT, '$export', 'ok');
         return {
           result: 'exported',
           json: JSON.stringify(doc, null, 2) + '\n',
@@ -816,7 +1163,10 @@ export class MockCore {
           return { result: 'error', code: 'invalid-request', message: 'export document is not JSON' };
         }
         const err = this.validateImport(doc);
-        if (err) return err;
+        if (err) {
+          if (err.result === 'error') this.audit(SHIM_FINGERPRINT, '$import', err.code);
+          return err;
+        }
         const valid = doc as {
           bookmarks: Array<{
             id: string;
@@ -880,6 +1230,7 @@ export class MockCore {
           updated_at: b.updatedAt,
           last_used_at: b.lastUsedAt,
         }));
+        this.audit(SHIM_FINGERPRINT, '$import', 'ok');
         return { result: 'ok' };
       }
       case 'destroy-vault':
@@ -888,6 +1239,7 @@ export class MockCore {
         this.bookmarks = [];
         this.password = null;
         this.state = 'no-vault';
+        this.audit(SHIM_FINGERPRINT, '$destroy-vault', 'ok');
         return { result: 'ok' };
       default:
         return { result: 'error', code: 'invalid-request', message: 'unsupported by the mock' };

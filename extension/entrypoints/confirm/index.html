@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>viper 访问请求</title>
+    <style>
+      body { padding: var(--space-4); overflow: auto; }
+      h1 { margin: 0 0 var(--space-2); font-size: var(--text-lg); font-weight: var(--weight-semibold); }
+      .lead { margin: 0 0 var(--space-3); color: var(--fg-secondary); }
+      .lead strong { color: var(--fg); }
+
+      .meta {
+        margin: 0 0 var(--space-3); padding: var(--space-3);
+        background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md);
+      }
+      .meta > div { display: flex; gap: var(--space-3); padding: 2px 0; }
+      .meta dt { flex: 0 0 4em; color: var(--fg-muted); }
+      .meta dd { margin: 0; word-break: break-all; }
+
+      .hint { margin: 0 0 var(--space-3); font-size: var(--text-sm); color: var(--fg-muted); }
+
+      /* pair 面板：pending 客户端轮询列表（vipper confirm 的 viper 变体） */
+      #pair-list { margin: 0 0 var(--space-3); }
+      .pair-client {
+        display: flex; align-items: baseline; gap: var(--space-2);
+        padding: var(--space-2) var(--space-3); margin-bottom: var(--space-2);
+        background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md);
+      }
+      .pair-client-name { font-weight: var(--weight-medium); }
+      .pair-client-fp { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); }
+      .pair-client-state { color: var(--warning); font-size: var(--text-sm); }
+      #pair-empty { margin: 0 0 var(--space-3); padding: var(--space-3); color: var(--fg-muted); background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md); }
+
+      .actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+      .countdown { margin: var(--space-2) 0 0; text-align: right; font-size: var(--text-sm); color: var(--fg-muted); }
+
+      #expired { text-align: center; padding: var(--space-4) 0; color: var(--fg-secondary); }
+    </style>
+  </head>
+  <body>
+    <main id="panel" hidden>
+      <h1>viper 配对请求</h1>
+      <p class="lead">以下客户端已登记，等待配对批准。</p>
+      <div id="pair-list"></div>
+      <p id="pair-empty" hidden>当前没有待批准的客户端。</p>
+      <p class="hint">
+        viper 的配对批准在 CLI 侧进行：对对应指纹执行
+        <code class="mono">viper-cli pairing approve</code>，批准后通道自动可用。
+        本面板每 2s 刷新。
+      </p>
+      <div class="actions">
+        <button id="btn-close" class="btn btn-ghost" type="button">关闭</button>
+      </div>
+    </main>
+    <main id="panel-authz" hidden>
+      <h1>viper 访问请求</h1>
+      <p class="lead">应用 <strong id="a-name-lead">…</strong> 请求读取私密记录，是否允许？</p>
+      <dl class="meta">
+        <div><dt>条目</dt><dd id="a-path" class="mono">…</dd></div>
+        <div><dt>客户端</dt><dd id="a-name">…</dd></div>
+        <div><dt>指纹</dt><dd id="a-fp" class="mono">…</dd></div>
+        <div><dt>时间</dt><dd id="a-at" class="mono">…</dd></div>
+      </dl>
+      <p class="hint">
+        「仅此一次」放行本次排队中的读取；「记住此客户端」把该指纹并入条目 ✅ 白名单（既有客户端保留）。
+        60s 未决定自动拒绝；关闭本窗口（Esc）即拒绝。仅允许你主动发起的读取。
+      </p>
+      <div class="actions">
+        <button id="a-btn-deny" class="btn btn-ghost" type="button">拒绝</button>
+        <button id="a-btn-once" class="btn btn-ghost" type="button">仅此一次</button>
+        <button id="a-btn-remember" class="btn btn-primary" type="button">记住此客户端</button>
+      </div>
+      <p class="countdown" id="a-countdown"></p>
+    </main>
+    <main id="panel-git-commit" hidden>
+      <h1>本地提交</h1>
+      <p class="lead">提交数据目录的全部改动（git add -A && git commit）。</p>
+      <div class="meta">
+        <input id="g-message" class="input" type="text" placeholder="提交信息（留空 = viper: snapshot <时间戳>）" />
+      </div>
+      <p class="hint">Esc / 关闭本窗口 = 取消，不会提交任何内容。</p>
+      <div class="actions">
+        <button id="g-btn-cancel" class="btn btn-ghost" type="button">取消</button>
+        <button id="g-btn-ok" class="btn btn-primary" type="button">提交</button>
+      </div>
+    </main>
+    <div id="expired" hidden>
+      <p id="expired-reason">该请求已失效。</p>
+    </div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>viper</title>
+    <!-- 首帧视图路由（同步、先于首帧绘制）：按 hash 打 data-view，
+         避免 #groups 打开时先闪书签视图；数据态最终来源是 main.ts -->
+    <script src="/wui-route.js"></script>
+    <style>
+      /* wui 页私有：整页锁定视口高度，仅三块内部滚动（vipper wui 同构） */
+      body { overflow: hidden; }
+      /* 首帧按 data-view 隐藏错误视图（main.ts 的 applyView 随后用内联
+         display 接管；两页都不用 hidden 属性——[hidden] !important 会压过这里） */
+      #page-groups { display: none; }
+      html[data-view='groups'] #page-bookmarks { display: none; }
+      html[data-view='groups'] #page-groups { display: flex; }
+      /* Settings → 常规 的 git 三按钮：灰=不可用、紫=可安全操作、
+         红=有未提交改动 / 需要推拉。行内紧凑，输出作为状态行。 */
+      .git-btn.grey { color: var(--fg-muted); }
+      .git-btn.mauve { color: var(--cat-mauve); border-color: var(--cat-mauve); }
+      .git-btn.red { color: var(--cat-red); border-color: var(--cat-red); }
+      .git-status {
+        margin: 0; max-height: 4.5em; overflow: auto;
+        font-size: var(--text-sm); color: var(--fg-muted);
+        white-space: pre-wrap; word-break: break-all;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page" id="page-bookmarks">
+      <!-- 顶行工具栏 -->
+      <div class="toolbar">
+        <div class="seg" id="status-seg">
+          <button class="seg-btn active" data-status="active">active</button>
+          <button class="seg-btn" data-status="archived">archived</button>
+        </div>
+        <input
+          class="input t-search"
+          id="search"
+          type="text"
+          placeholder="搜索书签名 / url / 备注（支持拼音）…"
+          data-zh-ph="搜索书签名 / url / 备注（支持拼音）…"
+          data-en-ph="Search name / url / remarks (pinyin)…"
+        />
+        <details class="msel" id="tag-filter">
+          <summary>TAGS ▾</summary>
+          <div class="msel-pop pop-row" id="tag-filter-pop"></div>
+        </details>
+        <details class="msel" id="link-filter">
+          <summary>LINS ▾</summary>
+          <div class="msel-pop" id="link-filter-pop"></div>
+        </details>
+        <button class="btn btn-primary" id="new-btn" data-zh="＋ 新增书签" data-en="＋ New Bookmark">
+          ＋ 新增书签
+        </button>
+      </div>
+
+      <!-- 🔔 提示横幅：socket 读取请求待决定（spec story 22） -->
+      <div class="prompt-banner" id="prompt-banner" hidden>
+        <span>🔔</span>
+        <div class="prompt-list" id="prompt-list"></div>
+      </div>
+
+      <!-- 锁定提示 + status/error 消息行 -->
+      <div class="msg-row">
+        <span class="ok" id="lock-hint" hidden
+          data-zh="保险库已锁定——元数据可搜索，写操作与私密内容不可用。"
+          data-en="Vault locked — metadata searchable, writes and secrets unavailable."></span>
+        <span class="ok" id="status"></span>
+        <span class="bad" id="error"></span>
+      </div>
+
+      <!-- 下区三块 -->
+      <div class="blocks-grid">
+        <!-- Settings：手风琴（内容由 JS 按真实数据渲染） -->
+        <div class="blk">
+          <div class="blk-head" data-zh="设置" data-en="Settings">设置</div>
+          <div class="blk-body settings-body">
+            <div class="set-group set-group-general open">
+              <button class="set-head"><span data-zh="常规" data-en="General">常规</span><span class="caret">▸</span></button>
+              <div class="set-body"><div class="set-body-inner"><div class="set-body-pad" id="settings-general"></div></div></div>
+            </div>
+            <div class="set-group set-group-tags">
+              <button class="set-head"><span data-zh="标签" data-en="Tags">标签</span><span class="caret">▸</span></button>
+              <div class="set-body"><div class="set-body-inner"><div class="set-body-pad" id="settings-tags"></div></div></div>
+            </div>
+            <div class="set-group set-group-linked">
+              <button class="set-head"><span data-zh="关联信息" data-en="Linked Infos">关联信息</span><span class="caret">▸</span></button>
+              <div class="set-body"><div class="set-body-inner"><div class="set-body-pad" id="settings-links"></div></div></div>
+            </div>
+            <div class="set-group set-group-backup">
+              <button class="set-head"><span data-zh="备份" data-en="Backup">备份</span><span class="caret">▸</span></button>
+              <div class="set-body"><div class="set-body-inner"><div class="set-body-pad" id="settings-backup"></div></div></div>
+            </div>
+            <div class="set-group set-group-clients">
+              <button class="set-head"><span data-zh="已配对客户端" data-en="Paired Clients">已配对客户端</span><span class="caret">▸</span></button>
+              <div class="set-body"><div class="set-body-inner"><div class="set-body-pad" id="settings-clients"></div></div></div>
+            </div>
+            <div class="set-group set-group-audit">
+              <button class="set-head"><span data-zh="审计日志" data-en="Audit Log">审计日志</span><span class="caret">▸</span></button>
+              <div class="set-body"><div class="set-body-inner"><div class="set-body-pad" id="settings-audit"></div></div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- results -->
+        <div class="blk">
+          <div class="blk-head" data-zh="结果" data-en="Results">结果</div>
+          <div class="blk-body results-body">
+            <table class="results-table">
+              <colgroup>
+                <col class="c-fav" /><col class="c-title" /><col class="c-tags" />
+                <col class="c-links" /><col class="c-urls" /><col class="c-accts" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th></th>
+                  <th data-zh="书签名" data-en="Bookmark">书签名</th>
+                  <th>tags</th>
+                  <th>linkedInfos</th>
+                  <th data-zh="url数" data-en="URLs">url数</th>
+                  <th data-zh="账号数" data-en="Accounts">账号数</th>
+                </tr>
+              </thead>
+              <tbody id="results-body"></tbody>
+            </table>
+            <div class="empty" id="results-empty" hidden data-zh="无匹配书签" data-en="No matching bookmarks">
+              无匹配书签
+            </div>
+          </div>
+        </div>
+
+        <!-- contents：展示态 / 编辑态（原地切换，DOM 由 JS 渲染） -->
+        <div class="blk contents-col">
+          <div class="blk-head" id="contents-head" data-zh="详情" data-en="Contents">详情</div>
+          <div class="blk-body" id="contents-view">
+            <div class="empty" data-zh="← 选择一条书签" data-en="← Select a bookmark">← 选择一条书签</div>
+          </div>
+          <div class="blk-body" id="contents-edit" hidden></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- groups 视图（wui.html#groups）：chips 行（←/→ 选中，回车打开）+ 管理
+         面板（#groups-mount，纯扩展本地状态，保险库锁定态可用）+ 书签搜索栏 -->
+    <div class="page" id="page-groups">
+      <div class="toolbar gp-chips" id="gp-chips"></div>
+      <div class="gp-body">
+        <div class="gp-main" id="groups-mount"></div>
+        <div class="gp-side">
+          <input
+            class="input"
+            id="gp-search"
+            type="text"
+            placeholder="搜索书签加入当前组…（/）"
+            data-zh-ph="搜索书签加入当前组…（/）"
+            data-en-ph="Search bookmarks to add to the group… (/)"
+          />
+          <div class="gp-results" id="gp-results"></div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+
+    <!-- 解锁门控覆盖层（no-vault → 创建主密码；locked → 解锁（可跳过只读）；
+         pairing-pending / corrupt → 提示卡；unlocked → 直接移除） -->
+    <div id="unlock-overlay" data-state="idle" data-mode="unlock" hidden>
+      <div class="corner">
+        <div class="seg" id="ov-scheme-seg">
+          <button class="seg-btn active" data-scheme="dark">dark</button>
+          <button class="seg-btn" data-scheme="light">light</button>
+        </div>
+        <div class="seg" id="ov-lang-seg">
+          <button class="seg-btn" data-lang="en">en</button>
+          <button class="seg-btn active" data-lang="zh">中</button>
+        </div>
+      </div>
+      <div class="stage">
+        <div class="logo-wrap">
+          <svg class="ring" viewBox="0 0 148 148">
+            <g class="ring-rot" style="transform-origin: 74px 74px">
+              <circle class="track" cx="74" cy="74" r="70"></circle>
+              <circle class="prog" cx="74" cy="74" r="70"></circle>
+            </g>
+          </svg>
+          <svg class="lock" viewBox="0 0 64 64" aria-hidden="true">
+            <path class="shackle" d="M22 32 V21 a10 10 0 0 1 20 0 V32"></path>
+            <rect class="lock-body" x="14" y="30" width="36" height="26" rx="5"></rect>
+            <circle class="keyhole" cx="32" cy="40" r="3.5"></circle>
+            <rect class="keyhole" x="30.5" y="41" width="3" height="7" rx="1.5"></rect>
+          </svg>
+        </div>
+        <div class="brand">viper</div>
+        <div class="unlock-card">
+          <div>
+            <h1 id="ov-title" data-zh="解锁" data-en="Unlock">解锁</h1>
+            <p class="card-desc" id="ov-desc"
+               data-zh="输入主密码以解密书签库"
+               data-en="Enter your master password to decrypt the vault">输入主密码以解密书签库</p>
+          </div>
+          <input class="input" id="ov-pw1" type="password"
+                 data-zh-ph="主密码" data-en-ph="Master password" placeholder="主密码" />
+          <input class="input" id="ov-pw2" type="password" hidden
+                 data-zh-ph="确认主密码" data-en-ph="Confirm master password" placeholder="确认主密码" />
+          <div class="alert alert-warning" id="ov-warning" hidden
+               data-zh="主密码不会被存储，忘记后无法找回——没有密保问题，没有重置入口。"
+               data-en="The master password is never stored and cannot be recovered — no security questions, no reset.">主密码不会被存储，忘记后无法找回——没有密保问题，没有重置入口。</div>
+          <div class="alert alert-danger" id="ov-error" hidden></div>
+          <button class="btn btn-primary" id="ov-submit" data-zh="解锁" data-en="Unlock">解锁</button>
+          <button class="btn btn-ghost" id="ov-dismiss" hidden
+                  data-zh="只读浏览（元数据可搜索）"
+                  data-en="Browse read-only (metadata searchable)">只读浏览（元数据可搜索）</button>
+        </div>
+      </div>
+      <div class="ripple"></div>
+    </div>
+
+    <!-- 多 URL 二级菜单 -->
+    <div id="url-menu" hidden><div class="menu-card" id="url-menu-card"></div></div>
+
+    <!-- 通用确认弹窗（危险操作二次确认）：标题/正文/按钮文案由 confirmDialog() 填充 -->
+    <div id="confirm-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="confirm-card">
+        <div class="confirm-title" id="confirm-title"></div>
+        <div class="confirm-body" id="confirm-body"></div>
+        <div class="confirm-actions">
+          <button class="btn btn-ghost" id="confirm-cancel">取消</button>
+          <button class="btn btn-danger" id="confirm-ok">删除</button>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

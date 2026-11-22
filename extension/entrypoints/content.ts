@@ -109,7 +109,7 @@ function showBanner(
 }
 
 const UNLOCK_GUIDANCE =
-  'viper: vault is locked — click the viper toolbar icon and unlock to continue.';
+  'viper: vault is locked — press the viper launcher shortcut (Alt+.) to unlock.';
 
 export default defineContentScript({
   matches: ['<all_urls>'],
@@ -117,18 +117,24 @@ export default defineContentScript({
   main() {
     const client = new ViperClient(new BackgroundChannel());
 
-    // ── Autofill (spec story 17) ─────────────────────────────────────
-    const forms = detectLoginForms();
-    if (forms.length > 0) {
+    // ── Autofill (spec story 17)：页面加载时被动跑一次；Alt+P 命令经
+    //    background 发 `viper:autofill-now` 主动触发同一流程。锁定态引导
+    //    打开 wui 解锁页（show() 聚焦语义，不 toggle）。 ────────────────
+    const runAutofill = (): void => {
+      const forms = detectLoginForms();
+      if (forms.length === 0) return;
       void autofillForUrl(client, location.href).then((outcome) => {
         switch (outcome.kind) {
           case 'fill': {
-            const [account] = outcome.accounts;
-            fillFields(forms[0], account.username, account.password);
+            const account = outcome.accounts[0]!;
+            fillFields(forms[0]!, account.username, account.password);
             break;
           }
           case 'locked':
             showBanner(UNLOCK_GUIDANCE);
+            void browser.runtime
+              .sendMessage({ type: 'viper:open-launcher' })
+              .catch(() => undefined);
             break;
           case 'none':
             break;
@@ -137,7 +143,11 @@ export default defineContentScript({
             break;
         }
       });
-    }
+    };
+    runAutofill();
+    browser.runtime.onMessage.addListener((message) => {
+      if (message?.type === 'viper:autofill-now') runAutofill();
+    });
 
     // ── Save interception (spec stories 13, 17) ──────────────────────
     // Document-level listener (capture phase) so dynamically added login

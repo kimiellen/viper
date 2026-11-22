@@ -176,6 +176,22 @@ fn run(args: Vec<String>) -> Result<(), String> {
             println!("remote: {}", remote.as_deref().unwrap_or("(none)"));
             Ok(())
         }
+        // The cli has no sync-status subcommand (the wui three-button UI
+        // is its surface); the arm exists for exhaustiveness.
+        Response::GitSyncStatus {
+            initialized,
+            remote_configured,
+            dirty,
+            ahead,
+            behind,
+        } => {
+            println!("initialized: {initialized}");
+            println!("remote_configured: {remote_configured}");
+            println!("dirty: {dirty}");
+            println!("ahead: {ahead}");
+            println!("behind: {behind}");
+            Ok(())
+        }
         Response::GitOutput {
             command,
             exit_code,
@@ -190,6 +206,25 @@ fn run(args: Vec<String>) -> Result<(), String> {
             } else {
                 Err(format!("git exited with code {exit_code}"))
             }
+        }
+        // The cli has no settings/audit/management-table subcommands
+        // (they are the extension's channel); the arms exist only for
+        // exhaustiveness.
+        Response::Settings {
+            auto_archive_days, ..
+        } => {
+            println!("autoArchiveDays: {auto_archive_days}");
+            Ok(())
+        }
+        Response::Audit { entries } => {
+            for e in entries {
+                println!("{}\t{}\t{}\t{}", e.time, e.client, e.reference, e.result);
+            }
+            Ok(())
+        }
+        Response::TagCreated { id } | Response::LinkedInfoCreated { id } => {
+            println!("{id}");
+            Ok(())
         }
     }
 }

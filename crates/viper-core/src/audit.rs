@@ -108,6 +108,17 @@ impl AuditLog {
         self.entries.len()
     }
 
+    /// The last `limit` retained entries, NEWEST first (the `read-audit`
+    /// op's view of the rolling log).
+    pub fn latest(&self, limit: usize) -> Vec<AuditEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
     /// Log one secret-read outcome. Appends a line when under the cap;
     /// once the log is full, rolls over: the oldest entry is dropped and
     /// the file is rewritten with exactly the last `cap` entries.

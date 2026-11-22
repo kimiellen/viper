@@ -176,6 +176,85 @@ pub enum Request {
         name: String,
         exposure: SocketExposure,
     },
+    /// Refresh a bookmark's `lastUsedAt` (使用 时间, GLOSSARY): the
+    /// extension calls this when a bookmark is opened in the browser or
+    /// added to a tab group. (`get` and `get-accounts` refresh it
+    /// implicitly on a successful serve.) A usage signal, not a content
+    /// edit: `updatedAt` is NOT bumped. Management op: `full` capability,
+    /// unlocked vault, write-through (it feeds 自动归档).
+    Touch { bookmark_id: String },
+    /// Read the vault settings (currently just `autoArchiveDays`, the
+    /// 自动归档 threshold in days, 0 = off). Settings live in vault.json
+    /// and sync with the vault (confirmed design). Plaintext metadata:
+    /// readable while locked. `full` capability only.
+    GetSettings,
+    /// Replace the vault settings. A vault write: unlocked only,
+    /// write-through.
+    SetSettings { auto_archive_days: u64 },
+    /// Read the rolling audit log (spec stories 25–26): the last `limit`
+    /// entries, NEWEST FIRST. The audit log is a per-device security
+    /// record (never inside vault.json, never synced), so this works in
+    /// any vault state. `full` capability only.
+    ReadAudit { limit: u32 },
+
+    // ── Tag / linkedInfo CRUD (management tables; wave-1) ───────────────
+    // Tags and linkedInfos are global arrays in the vault; bookmarks
+    // reference them by id. All are management ops: `full` capability,
+    // unlocked vault, write-through. Tag/linkedInfo NAMES are globally
+    // unique (`duplicate` otherwise; renames exclude the entry itself).
+    /// Create a global tag; the core assigns the id.
+    CreateTag { name: String, color: String },
+    /// Replace a tag's name/color in full (rename: uniqueness re-checked
+    /// excluding the tag itself).
+    UpdateTag {
+        id: String,
+        name: String,
+        color: String,
+    },
+    /// Delete a tag, STRIPPING its references from every bookmark (the
+    /// documented wave-1 choice; vipper instead rejects deleting a
+    /// referenced tag — see the manage-UI semantics note in the core).
+    DeleteTag { id: String },
+    /// Create a global linked info; the core assigns the id. `value`
+    /// stays plaintext (DESIGN.md §5).
+    CreateLinkedInfo { name: String, value: String },
+    /// Replace a linked info's name/value in full (rename: uniqueness
+    /// re-checked excluding the entry itself).
+    UpdateLinkedInfo {
+        id: String,
+        name: String,
+        value: String,
+    },
+    /// Delete a linked info, stripping its references from every
+    /// bookmark (same choice as [`Request::DeleteTag`]).
+    DeleteLinkedInfo { id: String },
+
+    // ── Account CRUD (wave-1) ───────────────────────────────────────────
+    // Accounts live on bookmarks; the USERNAME is the per-bookmark
+    // handle (SaveLogin already updates a repeated username in place).
+    // Passwords arrive as plaintext over the encrypted channel and are
+    // re-encrypted on every write (fresh nonce). Management ops: `full`
+    // capability, unlocked vault, write-through. Account WRITES are not
+    // audited — only secret READS are (consistent with save-login).
+    /// Add a login account to a bookmark. `duplicate` when the username
+    /// already exists on that bookmark.
+    CreateAccount {
+        bookmark_id: String,
+        username: String,
+        password: String,
+    },
+    /// Replace an account's password, addressed by username (re-encrypted
+    /// with a fresh nonce).
+    UpdateAccount {
+        bookmark_id: String,
+        username: String,
+        password: String,
+    },
+    /// Remove an account, addressed by username.
+    DeleteAccount {
+        bookmark_id: String,
+        username: String,
+    },
     /// Initialize a git repo in the data directory (`git init -b main`;
     /// spec story 32, ADR-0002). Management op: `full` capability only.
     GitInit,
@@ -208,6 +287,16 @@ pub enum Request {
     /// Git state driving the settings UI grey logic (spec story 33):
     /// repo initialized? remote configured?
     GitStatus,
+    /// Full git state for the wui three-button UI: initialized, remote
+    /// configured, dirty (porcelain), ahead/behind vs `origin/main` —
+    /// all computed LOCALLY (no network). Management op: `full`
+    /// capability only.
+    GitSyncStatus,
+    /// `git fetch` pass-through — read-only network op; the ONLY
+    /// automatic network git operation permitted (ADR-0002 修正: the
+    /// manage UI fires one silent fetch on open). Management op: `full`
+    /// capability only.
+    GitFetch,
 
     // ── Autofill & save interception (spec stories 13, 17; ticket 08) ───
     /// Fetch a bookmark's decrypted login accounts for autofill. A secret
@@ -348,6 +437,16 @@ pub enum Response {
         initialized: bool,
         remote: Option<String>,
     },
+    /// `git-sync-status` response: the full local git state for the wui
+    /// three-button color logic (dirty from porcelain, ahead/behind vs
+    /// `origin/main`; both `(0, 0)` when the ref does not exist yet).
+    GitSyncStatus {
+        initialized: bool,
+        remote_configured: bool,
+        dirty: bool,
+        ahead: u32,
+        behind: u32,
+    },
     /// A git operation ran; raw exit code + stdout/stderr, verbatim
     /// (ADR-0002: viper interprets nothing, the user resolves everything).
     GitOutput {
@@ -379,8 +478,35 @@ pub enum Response {
     /// (epoch ms) is what the extension persists for the export-age
     /// reminder (spec story 37).
     Exported { json: String, exported_at: u64 },
+    /// `get-settings` response: the vault settings (自动归档 threshold in
+    /// days, 0 = off).
+    Settings { auto_archive_days: u64 },
+    /// `read-audit` response: the last `limit` audit entries, newest
+    /// first.
+    Audit { entries: Vec<AuditEntryInfo> },
+    /// `create-tag` succeeded; the new global tag's id.
+    TagCreated { id: String },
+    /// `create-linked-info` succeeded; the new global linked info's id.
+    LinkedInfoCreated { id: String },
     /// The request was rejected or failed.
     Error { code: ErrorCode, message: String },
+}
+
+/// One audit-log entry as served by [`Response::Audit`] (a wire mirror
+/// of the core's JSONL record): who read what, when, and how it ended —
+/// denials included (spec story 25).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntryInfo {
+    /// Epoch milliseconds.
+    pub time: u64,
+    /// Client fingerprint (pairing handle); `$core` for the daemon's own
+    /// entries (e.g. 自动归档 runs).
+    pub client: String,
+    /// 条目引用 (`<bookmark-id>/<record-name>`), or a `$`-prefixed core
+    /// action (`$export`, `$import`, `$auto-archive`, …).
+    pub reference: String,
+    /// Outcome: `ok` or a kebab-case error code / action result.
+    pub result: String,
 }
 
 /// One registered client in a [`Response::Clients`] listing (pairing
@@ -804,6 +930,8 @@ mod tests {
             (Request::GitPull, "git-pull"),
             (Request::GitPush, "git-push"),
             (Request::GitStatus, "git-status"),
+            (Request::GitSyncStatus, "git-sync-status"),
+            (Request::GitFetch, "git-fetch"),
         ] {
             let json = serde_json::to_value(&request).unwrap();
             assert_eq!(json["op"], tag);
@@ -815,6 +943,18 @@ mod tests {
         .unwrap();
         assert_eq!(status["result"], "git-status");
         assert_eq!(status["initialized"], true);
+        let sync = serde_json::to_value(Response::GitSyncStatus {
+            initialized: true,
+            remote_configured: true,
+            dirty: true,
+            ahead: 2,
+            behind: 1,
+        })
+        .unwrap();
+        assert_eq!(sync["result"], "git-sync-status");
+        assert_eq!(sync["dirty"], true);
+        assert_eq!(sync["ahead"], 2);
+        assert_eq!(sync["behind"], 1);
         let output = serde_json::to_value(Response::GitOutput {
             command: "git push".into(),
             exit_code: 1,
@@ -892,6 +1032,123 @@ mod tests {
         .unwrap();
         assert_eq!(json["result"], "exported");
         assert_eq!(json["exported_at"], 42);
+    }
+
+    #[test]
+    fn touch_op_is_kebab_case() {
+        let json = serde_json::to_value(Request::Touch {
+            bookmark_id: "id".into(),
+        })
+        .unwrap();
+        assert_eq!(json["op"], "touch");
+        assert_eq!(json["bookmark_id"], "id");
+    }
+
+    #[test]
+    fn settings_ops_are_kebab_case() {
+        let json = serde_json::to_value(Request::GetSettings).unwrap();
+        assert_eq!(json["op"], "get-settings");
+        let json = serde_json::to_value(Request::SetSettings {
+            auto_archive_days: 30,
+        })
+        .unwrap();
+        assert_eq!(json["op"], "set-settings");
+        assert_eq!(json["auto_archive_days"], 30);
+        let json = serde_json::to_value(Response::Settings {
+            auto_archive_days: 0,
+        })
+        .unwrap();
+        assert_eq!(json["result"], "settings");
+        assert_eq!(json["auto_archive_days"], 0);
+    }
+
+    #[test]
+    fn read_audit_op_is_kebab_case() {
+        let json = serde_json::to_value(Request::ReadAudit { limit: 50 }).unwrap();
+        assert_eq!(json["op"], "read-audit");
+        assert_eq!(json["limit"], 50);
+        let json = serde_json::to_value(Response::Audit {
+            entries: vec![AuditEntryInfo {
+                time: 1_700_000_000_000,
+                client: "fp".into(),
+                reference: "id/name".into(),
+                result: "ok".into(),
+            }],
+        })
+        .unwrap();
+        assert_eq!(json["result"], "audit");
+        assert_eq!(json["entries"][0]["reference"], "id/name");
+    }
+
+    #[test]
+    fn management_table_and_account_ops_are_kebab_case() {
+        for (request, tag) in [
+            (
+                Request::CreateTag {
+                    name: "work".into(),
+                    color: "blue".into(),
+                },
+                "create-tag",
+            ),
+            (
+                Request::UpdateTag {
+                    id: "t".into(),
+                    name: "work".into(),
+                    color: "blue".into(),
+                },
+                "update-tag",
+            ),
+            (Request::DeleteTag { id: "t".into() }, "delete-tag"),
+            (
+                Request::CreateLinkedInfo {
+                    name: "backup".into(),
+                    value: "v".into(),
+                },
+                "create-linked-info",
+            ),
+            (
+                Request::UpdateLinkedInfo {
+                    id: "l".into(),
+                    name: "backup".into(),
+                    value: "v".into(),
+                },
+                "update-linked-info",
+            ),
+            (
+                Request::DeleteLinkedInfo { id: "l".into() },
+                "delete-linked-info",
+            ),
+            (
+                Request::CreateAccount {
+                    bookmark_id: "b".into(),
+                    username: "alice".into(),
+                    password: "p".into(),
+                },
+                "create-account",
+            ),
+            (
+                Request::UpdateAccount {
+                    bookmark_id: "b".into(),
+                    username: "alice".into(),
+                    password: "p".into(),
+                },
+                "update-account",
+            ),
+            (
+                Request::DeleteAccount {
+                    bookmark_id: "b".into(),
+                    username: "alice".into(),
+                },
+                "delete-account",
+            ),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json["op"], tag);
+        }
+        let json = serde_json::to_value(Response::TagCreated { id: "t".into() }).unwrap();
+        assert_eq!(json["result"], "tag-created");
+        let json = serde_json::to_value(Response::LinkedInfoCreated { id: "l".into() }).unwrap();
+        assert_eq!(json["result"], "linked-info-created");
     }
 
     #[test]

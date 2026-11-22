@@ -10,7 +10,7 @@ git buttons, export, and tab management on top of this skeleton.
 ## Architecture
 
 ```
-popup (UI) ──runtime messages──▶ background service worker
+wui page (UI) ──runtime messages──▶ background service worker
                                      │ chrome.runtime.connectNative("com.viper.shim")
                                      ▼
                             viper-cli native-shim  (dumb stdio↔UDS pipe)
@@ -31,10 +31,11 @@ popup (UI) ──runtime messages──▶ background service worker
   `full` client), then speaks encrypted request/response.
 - `lib/session-controller.ts` — serializes operations, tracks last known
   vault state, `wireIdleLock` (v1 interim auto-lock via `chrome.idle`).
-- `lib/popup-model.ts` — popup UI state machine (DOM-free, testable).
+- `lib/launcher.ts` — wui popup-window lifecycle (toggle semantics, source-tab memory; injectable, testable).
+- `lib/launcher-size.ts` / `lib/tabnav.ts` / `lib/wui-router.ts` / `lib/wui-keys.ts` — pure decision layers (window sizing, tab-group nav, hash routing, Esc/key layering).
 - `lib/mock-core.ts` — protocol mock for contract tests.
 - `entrypoints/` — thin WXT entrypoints (background service worker,
-  popup). All logic lives in `lib/`.
+  wui page, confirm window, options, tabs). All logic lives in `lib/`.
 
 ## Fixed dev extension ID (vipper M40 scheme)
 
@@ -71,7 +72,7 @@ The manage page's **Plaintext backup** panel implements spec stories
   and atomically replaces the vault.
 - **Clear local data (password change)**: there is no "change password"
   feature (ADR-0001). The flow is export → clear local data → create the
-  new master password (the popup's first-run prompt) → import here.
+  new master password (the wui unlock overlay's first-run prompt) → import here.
 
 ## Native messaging manifest
 `native-messaging/com.viper.shim.json`:
@@ -104,7 +105,6 @@ fixed one above (it is, thanks to the pinned key).
 - `tests/client.test.ts` — contract tests: first-run create, unlock/lock,
   locked-state metadata, duplicate rejection (against `MockCore`).
 - `tests/idle-lock.test.ts` — `chrome.idle` `locked` → core lock.
-- `tests/popup-model.test.ts` — UI modes incl. locked-state list.
 - `tests/channel.test.ts` — session crypto (roundtrip, replay/reorder,
   tamper).
 - `tests/e2e.node.test.ts` — **interop**: TS client over the real
