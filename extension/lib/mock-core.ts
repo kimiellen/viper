@@ -1,6 +1,7 @@
 import type {
   BookmarkStatus,
   ListBookmark,
+  PromptInfo,
   RecordInput,
   Request,
   Response,
@@ -8,6 +9,20 @@ import type {
   VaultState,
 } from './protocol';
 import type { MessageChannel } from './client';
+
+interface MockPrompt {
+  info: PromptInfo;
+  decision: boolean | null;
+  /** Waiting simulated fetches (their resolve callbacks). */
+  waiters: Array<(response: Response) => void>;
+}
+
+/** A simulated get-exposed fetch parked while locked (§7.4 queueing). */
+interface QueuedGet {
+  client: string;
+  reference: string;
+  resolve: (response: Response) => void;
+}
 
 interface MockRecord {
   name: string;
@@ -70,6 +85,15 @@ export class MockCore {
   /** Manual git sync state (ADR-0002): mirrors what `.git` + remote config mean. */
   private gitInitialized = false;
   private gitRemote: string | null = null;
+  /** 🔔 prompts raised by simulated get-exposed fetches (ticket 07);
+   *  wiped on lock, as in the real core. */
+  private prompts: MockPrompt[] = [];
+  /** Simulated fetches parked while locked (§7.4 queueing). */
+  private queuedGets: QueuedGet[] = [];
+  /** Issued tokens: `${client}\n${reference}` → expiry on the mock clock. */
+  private tokens = new Map<string, number>();
+  /** Token TTL (default 8h; overridable in tests). */
+  tokenTtlMs = 8 * 3600 * 1000;
   /** Every request received, in order (tests assert button → message). */
   readonly requests: Request[] = [];
 
@@ -91,6 +115,102 @@ export class MockCore {
   /** The out-of-band deploy step (`viper-cli pairing approve <fp>`). */
   approveShimOutOfBand(): void {
     this.paired = true;
+  }
+
+  /** Test hook: advance the mock clock (token TTL expiry, spec story 23). */
+  advanceTime(ms: number): void {
+    this.now += ms;
+  }
+
+  /**
+   * Test hook: simulate a `get-exposed` cli fetch (ticket 07). Mirrors
+   * the real core's semantics: ⛔ refuses, ✅ serves whitelisted clients
+   * (issuing a TTL-bound token), 🔔 raises a prompt and the returned
+   * promise stays pending until the extension resolves it; while locked
+   * the fetch QUEUES and resumes on unlock (§7.4). The extension's own
+   * channel is `full` and bypasses this policy entirely.
+   */
+  simulateGet(client: string, reference: string): Promise<Response> {
+    return new Promise((resolve) => this.trySimulatedGet(client, reference, resolve));
+  }
+
+  private trySimulatedGet(
+    client: string,
+    reference: string,
+    resolve: (response: Response) => void,
+  ): void {
+    if (this.state === 'locked') {
+      // §7.4: queue, do not error; resumes on unlock.
+      this.queuedGets.push({ client, reference, resolve });
+      return;
+    }
+    const slash = reference.indexOf('/');
+    const bookmark = this.bookmarks.find((b) => b.bookmark_id === reference.slice(0, slash));
+    const record = bookmark?.records.find((r) => r.name === reference.slice(slash + 1));
+    if (!bookmark || !record) {
+      resolve({ result: 'error', code: 'not-found', message: 'no such 条目引用' });
+      return;
+    }
+    if (record.template === 'note') {
+      resolve({
+        result: 'error',
+        code: 'denied',
+        message: 'notes carry no socketExposure; management clients only',
+      });
+      return;
+    }
+    const tokenKey = `${client}\n${reference}`;
+    const expiry = this.tokens.get(tokenKey);
+    if (expiry !== undefined && expiry > this.now) {
+      resolve({ result: 'secret', reference, content: record.content });
+      return;
+    }
+    this.tokens.delete(tokenKey);
+    const exposure = record.socketExposure ?? { mode: 'deny' as const, clients: [] };
+    switch (exposure.mode) {
+      case 'deny':
+        resolve({
+          result: 'error',
+          code: 'denied',
+          message: `record ${reference} is ⛔ (socketExposure deny)`,
+        });
+        return;
+      case 'allow':
+        if (!(exposure.clients ?? []).includes(client)) {
+          resolve({
+            result: 'error',
+            code: 'denied',
+            message: `client ${client} is not in the whitelist of ${reference}`,
+          });
+          return;
+        }
+        this.tokens.set(tokenKey, this.now + this.tokenTtlMs);
+        resolve({ result: 'secret', reference, content: record.content });
+        return;
+      case 'ask': {
+        let prompt = this.prompts.find(
+          (p) => p.info.client === client && p.info.reference === reference,
+        );
+        if (!prompt) {
+          prompt = {
+            info: {
+              id: `prompt-${this.prompts.length + 1}`,
+              client,
+              reference,
+              asked_at: this.now,
+            },
+            decision: null,
+            waiters: [],
+          };
+          this.prompts.push(prompt);
+        }
+        if (prompt.decision === null) {
+          prompt.waiters.push(resolve);
+          return;
+        }
+        return;
+      }
+    }
   }
 
   private newId(): string {
@@ -182,10 +302,69 @@ export class MockCore {
           return { result: 'error', code: 'wrong-password', message: 'wrong master password' };
         }
         this.state = 'unlocked';
+        // §7.4: fetches queued while locked resume, each per its policy.
+        const queued = this.queuedGets;
+        this.queuedGets = [];
+        for (const g of queued) this.trySimulatedGet(g.client, g.reference, g.resolve);
         return { result: 'ok' };
       case 'lock':
-        if (this.state === 'unlocked') this.state = 'locked';
+        if (this.state === 'unlocked') {
+          this.state = 'locked';
+          // Tokens and prompts are wiped on lock (spec story 23); fetches
+          // waiting on a prompt re-queue behind the lock (they re-raise a
+          // fresh prompt after unlock).
+          this.tokens.clear();
+          for (const p of this.prompts) {
+            for (const resolve of p.waiters) {
+              this.queuedGets.push({ client: p.info.client, reference: p.info.reference, resolve });
+            }
+          }
+          this.prompts = [];
+        }
         return { result: 'ok' };
+      case 'pending-prompts':
+        return {
+          result: 'prompts',
+          prompts: this.prompts.filter((p) => p.decision === null).map((p) => ({ ...p.info })),
+        };
+      case 'resolve-prompt': {
+        const prompt = this.prompts.find((p) => p.info.id === request.id);
+        if (!prompt) {
+          return { result: 'error', code: 'not-found', message: `no pending prompt ${request.id}` };
+        }
+        prompt.decision = request.allow;
+        if (request.allow) {
+          // Approval issues the token (fingerprint + 条目引用 + TTL)…
+          this.tokens.set(
+            `${prompt.info.client}\n${prompt.info.reference}`,
+            this.now + this.tokenTtlMs,
+          );
+        }
+        // …and releases the queued fetches waiting on the decision.
+        const waiters = prompt.waiters;
+        prompt.waiters = [];
+        const bookmark = this.bookmarks.find(
+          (b) => b.bookmark_id === prompt.info.reference.slice(0, prompt.info.reference.indexOf('/')),
+        );
+        const record = bookmark?.records.find(
+          (r) => r.name === prompt.info.reference.slice(prompt.info.reference.indexOf('/') + 1),
+        );
+        for (const resolve of waiters) {
+          if (request.allow && record) {
+            resolve({ result: 'secret', reference: prompt.info.reference, content: record.content });
+          } else {
+            resolve({
+              result: 'error',
+              code: 'denied',
+              message: `the user denied the 🔔 prompt for ${prompt.info.reference}`,
+            });
+          }
+        }
+        // The decision is consumed (approvals live on as tokens; a denial
+        // means the next fetch raises a FRESH prompt — 逐次批准).
+        this.prompts = this.prompts.filter((p) => p !== prompt);
+        return { result: 'ok' };
+      }
       case 'list':
         if (this.state === 'no-vault') {
           return { result: 'error', code: 'no-vault', message: 'no vault exists; create one first' };

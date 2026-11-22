@@ -1,6 +1,7 @@
 import { isError, type BookmarkDraft, type ViperClient } from './client';
 import type {
   ListBookmark,
+  PromptInfo,
   RecordInput,
   SocketExposure,
   VaultState,
@@ -19,6 +20,8 @@ export interface ManageView {
   setStatus(text: string): void;
   /** The filtered bookmark list (metadata only; safe while locked). */
   setBookmarks(bookmarks: ListBookmark[]): void;
+  /** The 🔔 prompts awaiting a user decision (spec story 22; ticket 07). */
+  setPrompts?(prompts: PromptInfo[]): void;
   setError(message: string): void;
 }
 
@@ -116,6 +119,27 @@ export class ManageModel {
     if (list.result !== 'list') return;
     this.all = list.bookmarks;
     this.applyFilter();
+    // 🔔 prompts only exist while unlocked (the core wipes them on lock);
+    // refresh them alongside the metadata.
+    await this.refreshPrompts();
+  }
+
+  /** 🔔 prompt channel (ticket 07): the prompts awaiting a decision. */
+  async refreshPrompts(): Promise<void> {
+    const response = await this.client.pendingPrompts();
+    if (response.result === 'prompts') this.view.setPrompts?.(response.prompts);
+  }
+
+  /** 批准: the core issues a TTL-bound token and the queued fetch proceeds. */
+  async approvePrompt(id: string): Promise<void> {
+    await this.client.resolvePrompt(id, true);
+    await this.refreshPrompts();
+  }
+
+  /** 拒绝: the queued fetch fails with a clear denial. */
+  async denyPrompt(id: string): Promise<void> {
+    await this.client.resolvePrompt(id, false);
+    await this.refreshPrompts();
   }
 
   /** Filter the rendered list (locked-state search keeps working). */

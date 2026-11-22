@@ -31,6 +31,13 @@
     <p id="status"></p>
     <p id="error"></p>
 
+    <!-- 🔔 exposure prompts (spec story 22): a waiting cli fetch is
+         released only by an explicit per-request decision here. -->
+    <section id="prompts" hidden>
+      <h2>🔔 Secret fetch requests awaiting your decision</h2>
+      <div id="prompt-list"></div>
+    </section>
+
     <section id="loading" data-mode="loading">Connecting to viper-core…</section>
 
     <section id="pairing-pending" data-mode="pairing-pending" hidden>

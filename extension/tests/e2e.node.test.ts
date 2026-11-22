@@ -124,14 +124,15 @@ describe.skipIf(!HAVE_BINARIES)('e2e: TS client ↔ real shim ↔ real core', ()
     expect(put.result).toBe('put-secret');
     const reference = (put as { reference: string }).reference;
 
-    // Lock: metadata readable, secrets refused.
+    // Lock: metadata readable; secret fetches QUEUE (§7.4, ticket 07) —
+    // a bounded wait (`wait_seconds`) fails with a clear wait-timeout.
     expect(await client.lock()).toEqual({ result: 'ok' });
     const list = await client.list();
     expect(list.result).toBe('list');
     expect((list as { bookmarks: unknown[] }).bookmarks).toHaveLength(1);
-    const lockedGet = await client.get(reference);
+    const lockedGet = await client.call({ op: 'get', reference, wait_seconds: 1 });
     expect(lockedGet.result).toBe('error');
-    expect((lockedGet as { code: string }).code).toBe('locked');
+    expect((lockedGet as { code: string }).code).toBe('wait-timeout');
 
     // Unlock: wrong password rejected, right password restores.
     const wrong = await client.unlock('nope');

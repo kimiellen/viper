@@ -3,6 +3,7 @@ import { defineBackground } from 'wxt/utils/define-background';
 
 import { ViperClient } from '../lib/client';
 import { NativeChannel, type FrameTransport } from '../lib/native';
+import { PromptWatcher } from '../lib/prompts';
 import { SessionController, wireIdleLock } from '../lib/session-controller';
 import type { Request } from '../lib/protocol';
 
@@ -53,6 +54,20 @@ export default defineBackground(() => {
         // v1 interim (replaced by system signals in v1.1): lock the vault
         // when the screen locks.
         wireIdleLock(browser.idle, controller);
+        // 🔔 prompt channel (ticket 07): poll the core for exposure
+        // prompts; badge the action and surface the manage page when one
+        // arrives (the queued cli fetch waits for the decision).
+        const watcher = new PromptWatcher(new ViperClient(channel));
+        let knownPromptIds = new Set<string>();
+        watcher.subscribe((prompts) => {
+          void browser.action.setBadgeText({ text: prompts.length > 0 ? '🔔' : '' });
+          const fresh = prompts.filter((p) => !knownPromptIds.has(p.id));
+          knownPromptIds = new Set(prompts.map((p) => p.id));
+          if (fresh.length > 0) {
+            void browser.tabs.create({ url: browser.runtime.getURL('/manage.html') });
+          }
+        });
+        watcher.start();
         return controller;
       })();
       // A dead shim/daemon must not wedge later requests: next call

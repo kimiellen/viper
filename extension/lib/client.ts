@@ -69,9 +69,24 @@ export class ViperClient {
     });
   }
 
-  /** Fetch a record by 条目引用 (`<bookmark-id>/<record-name>`). */
-  get(reference: string): Promise<Response> {
-    return this.channel.call({ op: 'get', reference });
+  /** Fetch a record by 条目引用 (`<bookmark-id>/<record-name>`).
+   *  Queues while locked / 🔔-pending (§7.4); `waitSeconds` bounds it. */
+  get(reference: string, waitSeconds?: number): Promise<Response> {
+    return this.channel.call(
+      waitSeconds === undefined
+        ? { op: 'get', reference }
+        : { op: 'get', reference, wait_seconds: waitSeconds },
+    );
+  }
+
+  /** 🔔 prompt channel (ticket 07): the prompts awaiting a user decision. */
+  pendingPrompts(): Promise<Response> {
+    return this.channel.call({ op: 'pending-prompts' });
+  }
+
+  /** The user's decision on a 🔔 prompt; `allow` issues a TTL-bound token. */
+  resolvePrompt(id: string, allow: boolean): Promise<Response> {
+    return this.channel.call({ op: 'resolve-prompt', id, allow });
   }
 
   /** Plaintext metadata; readable while locked (DESIGN.md §7.4). */

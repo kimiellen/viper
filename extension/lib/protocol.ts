@@ -35,7 +35,13 @@ export type ErrorCode =
   | 'disk-write'
   | 'internal'
   | 'pending'
-  | 'forbidden';
+  | 'forbidden'
+  /** socketExposure policy refusal: ⛔ / whitelist miss / prompt denied. */
+  | 'denied'
+  /** `get --wait N` expired while still queued (locked / prompt pending). */
+  | 'wait-timeout'
+  /** Non-blocking view of a queued 🔔 fetch (the daemon holds the line). */
+  | 'approval-pending';
 
 /** Client → core requests (encrypted inside channel packets). */
 export type Request =
@@ -45,12 +51,24 @@ export type Request =
   | { op: 'unlock'; master_password: string }
   | { op: 'lock' }
   | { op: 'put-secret'; bookmark_title: string; record_name: string; content: string }
-  /** Fetch a record by 条目引用. */
-  | { op: 'get'; reference: string }
+  /**
+   * Fetch a record by 条目引用. Queues while locked or awaiting a 🔔
+   * decision (§7.4); `wait_seconds` bounds the wait (`get --wait N`,
+   * spec story 10), absent = wait indefinitely.
+   */
+  | { op: 'get'; reference: string; wait_seconds?: number }
   /** Enumerate plaintext metadata (`full` capability only). */
   | { op: 'list' }
   | { op: 'approve-client'; fingerprint: string }
   | { op: 'revoke-client'; fingerprint: string }
+  /**
+   * 🔔 prompt channel (spec story 22; ticket 07): the extension POLLS the
+   * prompts awaiting a user decision, then answers each with
+   * `resolve-prompt`. (`full` capability only.)
+   */
+  | { op: 'pending-prompts' }
+  /** The user's per-request decision; `allow` issues a TTL-bound token. */
+  | { op: 'resolve-prompt'; id: string; allow: boolean }
   // ── Bookmark CRUD (spec stories 11–13; ticket 06) ──────────────────────
   // All management writes require an unlocked vault and the `full`
   // capability; the core is the sole writer (write-through to disk).
@@ -224,6 +242,18 @@ export interface ListBookmark {
   last_used_at: number;
 }
 
+/** One pending 🔔 exposure prompt (mirrors wire.rs `PromptInfo`). */
+export interface PromptInfo {
+  /** Handle for `resolve-prompt`. */
+  id: string;
+  /** Requesting client's fingerprint. */
+  client: string;
+  /** The 条目引用 being fetched. */
+  reference: string;
+  /** Epoch milliseconds when the prompt was raised. */
+  asked_at: number;
+}
+
 /** Core → client responses (encrypted). */
 export type Response =
   | { result: 'ok' }
@@ -246,6 +276,8 @@ export type Response =
    *  deliberately-unencrypted JSON document; `exported_at` (epoch ms)
    *  feeds the export-age reminder (story 37). */
   | { result: 'exported'; json: string; exported_at: number }
+  /** `pending-prompts` response: undecided 🔔 prompts. */
+  | { result: 'prompts'; prompts: PromptInfo[] }
   | { result: 'error'; code: ErrorCode; message: string };
 
 /** A decrypted login credential as served by `accounts` (plaintext over

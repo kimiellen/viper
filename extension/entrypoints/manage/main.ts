@@ -8,10 +8,12 @@ import type {
   ListBookmark,
   ListRecord,
   MatchRule,
+  PromptInfo,
   RecordInput,
   Request,
   Response,
 } from '../../lib/protocol';
+import { PromptWatcher } from '../../lib/prompts';
 
 /**
  * Management page (spec stories 11–16; ticket 06): full bookmark/record
@@ -119,6 +121,36 @@ class DomView implements ManageView {
 
   setError(message: string): void {
     this.byId('error').textContent = message;
+  }
+
+  /** 🔔 prompt panel (spec story 22; ticket 07): per-request approve/deny. */
+  setPrompts(prompts: PromptInfo[]): void {
+    const section = this.byId('prompts');
+    section.hidden = prompts.length === 0;
+    const list = this.byId('prompt-list');
+    list.replaceChildren();
+    const model = this.model();
+    for (const prompt of prompts) {
+      const row = el('div', { class: 'row' });
+      row.appendChild(el('span', { class: 'meta' }, `${prompt.client}`));
+      row.appendChild(el('span', {}, ` wants `));
+      row.appendChild(el('code', {}, prompt.reference));
+      row.appendChild(
+        button('批准 Allow', () => {
+          void model.approvePrompt(prompt.id);
+        }),
+      );
+      row.appendChild(
+        button(
+          '拒绝 Deny',
+          () => {
+            void model.denyPrompt(prompt.id);
+          },
+          true,
+        ),
+      );
+      list.appendChild(row);
+    }
   }
 
   setBookmarks(bookmarks: ListBookmark[]): void {
@@ -481,6 +513,16 @@ void backup.refresh();
 document.getElementById('search')!.addEventListener('input', (event) => {
   model.setQuery((event.target as HTMLInputElement).value);
 });
+
+// 🔔 prompt channel (ticket 07): while the manage page is open, poll for
+// exposure prompts so they render without waiting for a vault re-render.
+const promptWatcher = new PromptWatcher(new ViperClient(new BackgroundChannel()), 2000);
+promptWatcher.subscribe(() => {
+  // Route through the model so rendering stays in one place.
+  void model.refreshPrompts();
+});
+promptWatcher.start();
+window.addEventListener('pagehide', () => promptWatcher.stop());
 
 document.getElementById('nb-create')!.addEventListener('click', () => {
   const input = (id: string): HTMLInputElement | HTMLTextAreaElement =>
