@@ -217,6 +217,7 @@ function applyLangAll(): void {
     renderFilterPops();
     renderResults();
     renderSettings();
+    if (gpInitialized) void renderGroupsView();
     if (editing) renderEditForm();
     else void renderDetail();
   }
@@ -2010,46 +2011,50 @@ function renderPromptBanner(): void {
 // ---------- 过滤下拉 ----------
 
 function renderFilterPops(): void {
+  /** 勾选变化：两个视图的结果都刷新（共享 selTags/selLinks） */
   const onChange = () => {
     renderResults();
     void renderDetail();
+    renderGpResults();
   };
-  const tagPop = $('#tag-filter-pop');
-  tagPop.innerHTML = '';
   const tags = globalTags();
   // 剔除已失效的过滤选择
   for (const id of [...selTags]) if (!tags.some((x) => x.id === id)) selTags.delete(id);
-  if (tags.length === 0) tagPop.append(el('div', 'none', t('empty')));
-  for (const tag of tags) {
-    const label = document.createElement('label');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = selTags.has(tag.id);
-    cb.addEventListener('change', () => {
-      if (cb.checked) selTags.add(tag.id);
-      else selTags.delete(tag.id);
-      onChange();
-    });
-    label.append(cb, tagChip(tag));
-    tagPop.append(label);
+  for (const pop of [$('#tag-filter-pop'), $('#gp-tag-filter-pop')]) {
+    pop.innerHTML = '';
+    if (tags.length === 0) pop.append(el('div', 'none', t('empty')));
+    for (const tag of tags) {
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = selTags.has(tag.id);
+      cb.addEventListener('change', () => {
+        if (cb.checked) selTags.add(tag.id);
+        else selTags.delete(tag.id);
+        onChange();
+      });
+      label.append(cb, tagChip(tag));
+      pop.append(label);
+    }
   }
-  const linkPop = $('#link-filter-pop');
-  linkPop.innerHTML = '';
   const links = globalLinks();
   for (const id of [...selLinks]) if (!links.some((x) => x.id === id)) selLinks.delete(id);
-  if (links.length === 0) linkPop.append(el('div', 'none', t('empty')));
-  for (const l of links) {
-    const label = document.createElement('label');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = selLinks.has(l.id);
-    cb.addEventListener('change', () => {
-      if (cb.checked) selLinks.add(l.id);
-      else selLinks.delete(l.id);
-      onChange();
-    });
-    label.append(cb, document.createTextNode(l.name));
-    linkPop.append(label);
+  for (const pop of [$('#link-filter-pop'), $('#gp-link-filter-pop')]) {
+    pop.innerHTML = '';
+    if (links.length === 0) pop.append(el('div', 'none', t('empty')));
+    for (const l of links) {
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = selLinks.has(l.id);
+      cb.addEventListener('change', () => {
+        if (cb.checked) selLinks.add(l.id);
+        else selLinks.delete(l.id);
+        onChange();
+      });
+      label.append(cb, document.createTextNode(l.name));
+      pop.append(label);
+    }
   }
 }
 
@@ -2154,7 +2159,7 @@ function applyView(view: WuiView): void {
 const router = new WuiRouter({ initialHash: location.hash, onView: applyView });
 window.addEventListener('hashchange', () => router.navigate(location.hash));
 
-// ---------- 标签组（spec story 18；vipper wui groups 移植的紧凑版） ----------
+// ---------- 标签组（spec story 18；vipper wui groups 视图忠实移植） ----------
 //
 // 数据全部在扩展本地（lib/groups.ts）：保险库锁定态照样可用，只有「加入
 // 书签后刷新 lastUsedAt」的 touch 需要 core（锁定态失败即忽略）。
@@ -2164,429 +2169,901 @@ const gpStore = createGroupsStore({
   session: browser.storage.session as unknown as GroupsStorageLike,
 });
 
-let gpIndex: GroupIndexEntry[] = [];
-let gpSelectedId: string | null = null;
-let gpDef: TabGroupDef | null = null;
-let gpMatches: ListBookmark[] = [];
-let gpResultIdx = 0;
-let gpQuery = '';
-let gpNewFormOpen = false;
-let gpRenameOpen = false;
-let gpInitialized = false;
-
-/** groups 视图表单/菜单打开（Esc 分层用） */
-const gpFormOpen = (): boolean => gpNewFormOpen || gpRenameOpen;
-
 const gpText = (zh: string, en: string): string => (lang === 'zh' ? zh : en);
 
-function gpChips(): HTMLElement[] {
-  return [...document.querySelectorAll<HTMLElement>('#gp-chips .gp-chip')];
+let groupIdx: GroupIndexEntry[] = [];
+let selectedGroupId: string | null = null;
+/** 当前选中组的完整详情（条目操作的直接数据源） */
+let selectedGroupDef: TabGroupDef | null = null;
+let gpInitialized = false;
+
+async function renderGroupsView(): Promise<void> {
+  groupIdx = await gpStore.listGroups();
+  // 初始选中 = 最后一次选中（展开）的组（失效则回退到第一个）
+  if (!groupIdx.some((g) => g.id === selectedGroupId)) {
+    const last = await gpStore.getLastOpenedGroupId();
+    selectedGroupId = (groupIdx.some((g) => g.id === last) ? last : groupIdx[0]?.id) ?? null;
+  }
+  renderGroupChips();
+  await renderGroupPanel();
+  renderGpResults();
 }
 
-function gpRenderChips(): void {
+function renderGroupChips(): void {
   const box = $('#gp-chips');
+  const scrollLeft = box.scrollLeft; // 重渲染不把用户滚到的位置弹回行首
   box.innerHTML = '';
-  for (const g of gpIndex) {
-    const chip = el('button', `gp-chip${g.id === gpSelectedId ? ' on' : ''}`);
-    chip.type = 'button';
-    chip.title = g.title;
-    const dot = el('span', 'gp-dot');
-    dot.style.background = `var(${GROUP_COLOR_VARS[g.color]})`;
-    chip.append(dot, document.createTextNode(`${g.title} · ${g.entryCount}`));
-    chip.addEventListener('click', () => void gpSelect(g.id));
+  for (const g of groupIdx) {
+    const chip = el('span', 'gp-chip', g.title);
+    chip.dataset.id = g.id;
+    const colorVar = `var(${GROUP_COLOR_VARS[g.color]})`;
+    chip.style.background = `color-mix(in srgb, ${colorVar} 14%, transparent)`;
+    chip.style.color = colorVar;
+    if (g.id === selectedGroupId) chip.classList.add('selected');
+    chip.addEventListener('click', () => {
+      // 拖动结束浏览器仍会补一个 click：此时 dragging 类还在，不要把拖动当选中
+      if (chip.classList.contains('dragging')) return;
+      selectGroup(g.id);
+    });
+    attachSortDrag(
+      chip,
+      box,
+      '.gp-chip',
+      'x',
+      () => void persistGroupOrder(),
+      // 拖动期间隐藏连接线：chip 在浮起/让位，静态折线会指在旧位置
+      () => document.querySelector('#gp-link')?.setAttribute('hidden', ''),
+    );
     box.append(chip);
   }
-  const add = el('button', 'gp-chip gp-chip-new', '＋');
-  add.type = 'button';
-  add.title = gpText('新建组', 'New group');
-  add.addEventListener('click', () => {
-    gpNewFormOpen = true;
-    gpRenameOpen = false;
-    void gpRenderMain();
-  });
-  box.append(add);
+  box.scrollLeft = scrollLeft;
+  box.classList.toggle('overflowing', box.scrollWidth > box.clientWidth + 1);
+  updateGroupAccents();
 }
 
-async function gpRenderMain(): Promise<void> {
-  const mount = $('#groups-mount');
-  mount.innerHTML = '';
-  if (gpNewFormOpen) {
-    mount.append(gpNewGroupForm());
+function selectGroup(id: string): void {
+  closeEditGroupForm();
+  selectedGroupId = id;
+  void gpStore.setLastOpenedGroupId(id); // 选中即记录：下次 Alt+, 初始落在此组
+  renderGroupChips();
+  void renderGroupPanel();
+  document
+    .querySelector(`#gp-chips [data-id="${id}"]`)
+    ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+/**
+ * 连接折线 + 管理栏边框跟随选中组颜色。
+ * 折线路径固定为：选中 chip 底部中点 → chips 行与两栏间空档的中线 → 管理栏顶边中点（两个 90° 转弯，两段竖线等长）。
+ * 画在覆盖整个 groups 页面的 SVG 上，chips 溢出到右半区时落点仍是管理栏中线，不会跑进右栏。
+ * 选中 chip 滚出 chips 视口时隐藏。
+ */
+function updateGroupAccents(): void {
+  if (router.view !== 'groups') return; // resize/scroll 监听常驻，书签视图下不必算
+  const sel = groupIdx.find((g) => g.id === selectedGroupId);
+  // SVG 元素没有 hidden IDL 属性（那是 HTMLElement 的），显隐必须走属性
+  const link = document.querySelector<SVGSVGElement>('#gp-link')!;
+  const path = document.querySelector<SVGPolylineElement>('#gp-link-path')!;
+  const hide = () => link.setAttribute('hidden', '');
+  if (!sel) {
+    $('#gp-panel').style.borderColor = '';
+    hide();
     return;
   }
-  if (!gpDef) {
-    mount.append(
-      el('div', 'empty', gpText('← 选择或新建一个标签组', '← Select or create a tab group')),
-    );
+  const colorVar = `var(${GROUP_COLOR_VARS[sel.color]})`;
+  $('#gp-panel').style.borderColor = colorVar;
+  const chip = document.querySelector<HTMLElement>(`#gp-chips [data-id="${sel.id}"]`);
+  if (!chip) {
+    hide();
     return;
   }
-  const def = gpDef;
-  const head = el('div', 'gp-head');
-  if (gpRenameOpen) {
-    head.append(gpRenameForm(def));
-  } else {
-    head.append(el('h2', 'gp-title', def.title));
-    const rename = el('button', 'btn btn-ghost', gpText('改名', 'Rename'));
-    rename.type = 'button';
-    rename.addEventListener('click', () => {
-      gpRenameOpen = true;
-      void gpRenderMain();
-    });
-    const del = el('button', 'btn btn-ghost danger', gpText('删除组', 'Delete group'));
-    del.type = 'button';
-    del.addEventListener('click', () => void gpDeleteGroup(def));
-    head.append(rename, del);
+  const chipsBox = $('#gp-chips').getBoundingClientRect();
+  const chipBox = chip.getBoundingClientRect();
+  const cx = chipBox.left + chipBox.width / 2;
+  if (cx < chipsBox.left || cx > chipsBox.right) {
+    hide();
+    return;
   }
-
-  // 9 色（chrome.tabGroups.Color）
-  const colors = el('div', 'gp-colors');
-  for (const c of GROUP_COLORS) {
-    const b = el('button', `gp-color${c === def.color ? ' on' : ''}`);
-    b.type = 'button';
-    b.title = c;
-    b.style.background = `var(${GROUP_COLOR_VARS[c]})`;
-    b.addEventListener('click', () => void gpSetColor(c));
-    colors.append(b);
-  }
-
-  const list = el('div', 'gp-entries');
-  if (def.entries.length === 0) {
-    list.append(el('div', 'empty', gpText('组内还没有页面', 'No pages in this group yet')));
-  } else {
-    for (const entry of def.entries) list.append(gpEntryRow(entry));
-  }
-  mount.append(head, colors, list);
+  const pageBox = $('#page-groups').getBoundingClientRect();
+  const panelBox = $('#gp-panel').getBoundingClientRect();
+  const x1 = cx - pageBox.left;
+  const y0 = chipBox.bottom - pageBox.top;
+  const y2 = panelBox.top - pageBox.top;
+  // 水平段落在空档中线：两栏顶边平齐后，chip 底边到管理栏顶边就是整段空档，中线上下两段竖线等长
+  const y1 = (y0 + y2) / 2;
+  const x2 = panelBox.left + panelBox.width / 2 - pageBox.left;
+  path.setAttribute('points', `${x1},${y0} ${x1},${y1} ${x2},${y1} ${x2},${y2}`);
+  path.style.stroke = colorVar;
+  link.removeAttribute('hidden');
 }
 
-function gpNewGroupForm(): HTMLElement {
-  const form = el('div', 'gp-form');
-  const title = el('input', 'input') as HTMLInputElement;
-  title.placeholder = gpText('组名', 'Group name');
-  let color: GroupColor = 'blue';
-  const swatches = el('div', 'gp-swatches');
-  for (const c of GROUP_COLORS) {
-    const b = el('button', `gp-color${c === color ? ' on' : ''}`);
-    b.type = 'button';
-    b.title = c;
-    b.style.background = `var(${GROUP_COLOR_VARS[c]})`;
-    b.addEventListener('click', () => {
-      color = c;
-      swatches
-        .querySelectorAll('.gp-color')
-        .forEach((x, i) => x.classList.toggle('on', GROUP_COLORS[i] === c));
-    });
-    swatches.append(b);
+async function renderGroupPanel(): Promise<void> {
+  const sel = groupIdx.find((g) => g.id === selectedGroupId);
+  ($('#gp-add-tab') as HTMLButtonElement).disabled = !sel;
+  $('#gp-del-group').hidden = !sel;
+  $('#gp-edit-group').hidden = !sel;
+  closeAddMenu();
+  const box = $('#gp-entries');
+  box.innerHTML = '';
+  if (!sel) {
+    selectedGroupDef = null;
+    closeEditGroupForm();
+    box.append(el('div', 'empty', gpText('＋ 新建一个标签组开始', '＋ Create a tab group to start')));
+    return;
   }
-  const create = el('button', 'btn btn-primary', gpText('创建', 'Create'));
-  create.type = 'button';
-  const cancel = el('button', 'btn btn-ghost', gpText('取消', 'Cancel'));
-  cancel.type = 'button';
-  const submit = async (): Promise<void> => {
-    try {
-      const def = await gpStore.addGroup({ title: title.value, color });
-      gpNewFormOpen = false;
-      await gpRefreshAll();
-      await gpSelect(def.id);
-    } catch {
-      title.style.borderColor = 'var(--danger)'; // 组名为空 / 非法颜色
-    }
+  const def = await gpStore.getGroup(sel.id);
+  if (sel.id !== selectedGroupId) return; // await 期间切换了选中，放弃本次渲染
+  selectedGroupDef = def;
+  if (!def || def.entries.length === 0) {
+    box.append(el('div', 'empty', gpText('该组还没有页面', 'No pages in this group yet')));
+    return;
+  }
+  for (const entry of def.entries) box.append(entryRow(entry));
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** 内联线框图标（16×16，stroke=currentColor）：lock 闭合 / unlock 开启 / trash 删除 */
+function svgIcon(kind: 'lock' | 'unlock' | 'trash'): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  for (const [k, v] of Object.entries({
+    viewBox: '0 0 16 16', width: '16', height: '16',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5',
+    'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+  })) svg.setAttribute(k, v);
+
+  const path = (d: string) => {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
   };
-  create.addEventListener('click', () => void submit());
-  cancel.addEventListener('click', () => {
-    gpNewFormOpen = false;
-    void gpRenderMain();
-  });
-  title.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      void submit();
-    }
-  });
-  form.append(title, swatches, create, cancel);
-  queueMicrotask(() => title.focus());
-  return form;
+  if (kind === 'trash') {
+    path('M3 4.5h10M6.5 4.5v-1h3v1M4.6 4.5l.6 8h5.6l.6-8M6.8 7v3.6M9.2 7v3.6');
+    return svg;
+  }
+  const body = document.createElementNS(SVG_NS, 'rect');
+  for (const [k, v] of Object.entries({ x: '3.5', y: '7.5', width: '9', height: '5.5', rx: '1.5' })) {
+    body.setAttribute(k, v);
+  }
+  svg.append(body);
+  // 闭合锁梁居中；开启锁梁向右上敞开，状态一眼可辨
+  path(kind === 'lock' ? 'M5.5 7.5V5.2a2.5 2.5 0 0 1 5 0v2.3' : 'M10.5 7.5V5.2a2.5 2.5 0 0 0-5-.7');
+  return svg;
 }
 
-function gpRenameForm(def: TabGroupDef): HTMLElement {
-  const form = el('div', 'gp-form');
-  const title = el('input', 'input') as HTMLInputElement;
-  title.value = def.title;
-  const save = el('button', 'btn btn-primary', gpText('保存', 'Save'));
-  save.type = 'button';
-  const cancel = el('button', 'btn btn-ghost', gpText('取消', 'Cancel'));
-  cancel.type = 'button';
-  const commit = async (): Promise<void> => {
-    const trimmed = title.value.trim();
-    if (!trimmed) {
-      title.style.borderColor = 'var(--danger)';
-      return;
-    }
-    def.title = trimmed;
-    gpRenameOpen = false;
-    await gpSave(def, 'update');
-  };
-  save.addEventListener('click', () => void commit());
-  cancel.addEventListener('click', () => {
-    gpRenameOpen = false;
-    void gpRenderMain();
-  });
-  title.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      void commit();
-    }
-  });
-  form.append(title, save, cancel);
-  queueMicrotask(() => title.focus());
-  return form;
-}
-
-function gpEntryRow(entry: GroupEntry): HTMLElement {
+function entryRow(entry: GroupEntry): HTMLDivElement {
   const row = el('div', 'gp-entry');
+  row.dataset.id = entry.id;
+  const fav = el('img', 'favicon');
+  fav.src = faviconUrl(entry.url);
+  fav.alt = '';
+  fav.draggable = false; // 长按拖动排序时不要触发浏览器自带的图片拖拽
   const main = el('div', 'gp-entry-main');
-  main.append(
-    el('span', 'gp-entry-title', entry.title),
-    el('span', 'gp-entry-url mono', entry.url),
-  );
-  const lock = el('button', `gp-entry-btn${entry.locked ? ' on' : ''}`, entry.locked ? '🔒' : '🔓');
-  lock.type = 'button';
-  lock.title = entry.locked ? gpText('解锁条目', 'Unlock entry') : gpText('锁定条目', 'Lock entry');
-  lock.addEventListener('click', () => void gpToggleLock(entry));
-  const del = el('button', 'gp-entry-btn', '✕');
-  del.type = 'button';
-  del.title = gpText('从组中移除', 'Remove from group');
-  del.addEventListener('click', () => void gpRemoveEntry(entry.id));
-  row.append(main, lock, del);
+  main.append(el('span', 'gp-entry-title', entry.title), el('span', 'gp-entry-url mono', entry.url));
+  const lock = el('button', `gp-entry-btn gp-entry-lock${entry.locked ? ' on' : ''}`);
+  lock.append(svgIcon(entry.locked ? 'lock' : 'unlock'));
+  lock.title = entry.locked ? gpText('取消锁定', 'Unlock') : gpText('锁定（不随浏览器侧变化）', 'Lock (freeze against browser changes)');
+  lock.addEventListener('click', () => void toggleEntryLock(entry.id));
+  const del = el('button', 'gp-entry-btn gp-entry-del');
+  del.append(svgIcon('trash'));
+  del.title = gpText('删除页面', 'Remove page');
+  del.addEventListener('click', () => void removeEntry(entry.id));
+  row.append(fav, main, lock, del);
+  attachSortDrag(row, $('#gp-entries'), '.gp-entry', 'y', () => void persistEntryOrder());
   return row;
 }
 
-/** 详情变更的统一出口：写回快照 + 刷新 chips/面板 + 可选推送浏览器侧 */
-async function gpSave(
-  def: TabGroupDef,
-  op?: 'add' | 'remove' | 'reorder' | 'update',
-  entryId?: string,
-): Promise<void> {
-  await gpStore.saveGroup(def);
-  gpDef = def;
-  gpIndex = await gpStore.listGroups();
-  gpRenderChips();
-  await gpRenderMain();
-  if (op) gpPush(op, entryId);
+/** 条目变更的统一出口：写回详情并刷新面板（索引 entryCount 由 saveGroup 同步） */
+async function mutateEntries(fn: (entries: GroupEntry[]) => void): Promise<void> {
+  if (!selectedGroupDef) return;
+  fn(selectedGroupDef.entries);
+  await gpStore.saveGroup(selectedGroupDef);
+  await renderGroupPanel();
 }
 
-/** 管理页 → 浏览器：组打开时由 SW 实时作用；未打开时 SW no-op（快照为准） */
-function gpPush(op: 'add' | 'remove' | 'reorder' | 'update', entryId?: string): void {
-  if (!gpSelectedId) return;
+async function toggleEntryLock(entryId: string): Promise<void> {
+  await mutateEntries((entries) => {
+    const e = entries.find((x) => x.id === entryId);
+    if (e) e.locked = !e.locked;
+  });
+}
+
+/** 管理页 → 浏览器推送（M30）：组打开时由 SW 实时作用到浏览器标签；未打开时 SW no-op */
+function pushGroupOp(op: 'add' | 'remove' | 'reorder' | 'update', entryId?: string): void {
+  if (!selectedGroupId) return;
   void browser.runtime
-    .sendMessage({ type: 'vipper:group-push', groupId: gpSelectedId, op, entryId })
+    .sendMessage({ type: 'vipper:group-push', groupId: selectedGroupId, op, entryId })
     .catch(() => {});
 }
 
-async function gpSelect(id: string): Promise<void> {
-  gpSelectedId = id;
-  gpNewFormOpen = false;
-  gpRenameOpen = false;
-  gpDef = await gpStore.getGroup(id);
-  await gpStore.setLastOpenedGroupId(id);
-  gpRenderChips();
-  await gpRenderMain();
-  gpRenderResults();
-}
-
-async function gpRefreshAll(): Promise<void> {
-  gpIndex = await gpStore.listGroups();
-  if (!gpIndex.some((g) => g.id === gpSelectedId)) gpSelectedId = gpIndex[0]?.id ?? null;
-  gpDef = gpSelectedId ? await gpStore.getGroup(gpSelectedId) : null;
-  if (gpSelectedId) await gpStore.setLastOpenedGroupId(gpSelectedId);
-  gpRenderChips();
-  await gpRenderMain();
-  gpRenderResults();
-}
-
-async function gpEnterView(): Promise<void> {
-  if (!gpInitialized) {
-    gpInitialized = true;
-    const last = await gpStore.getLastOpenedGroupId();
-    gpIndex = await gpStore.listGroups();
-    gpSelectedId = gpIndex.find((g) => g.id === last)?.id ?? gpIndex[0]?.id ?? null;
-    gpDef = gpSelectedId ? await gpStore.getGroup(gpSelectedId) : null;
-  }
-  gpRenderChips();
-  await gpRenderMain();
-  gpRenderResults();
-  // 标签组是纯本地状态（spec story 18）：锁定态不拦，直接可操作
-  if (gateMode === 'unlock') overlay.hidden = true;
-}
-
-async function gpSetColor(color: GroupColor): Promise<void> {
-  if (!gpDef) return;
-  gpDef.color = color;
-  await gpSave(gpDef, 'update');
-}
-
-async function gpDeleteGroup(def: TabGroupDef): Promise<void> {
-  const ok = await confirmDialog({
-    title: gpText(`删除标签组「${def.title}」？`, `Delete tab group “${def.title}”?`),
-    body: gpText(
-      '只删除扩展里的快照，不关闭浏览器中已打开的标签页。',
-      'Deletes the saved snapshot only; open browser tabs are left alone.',
-    ),
-    okLabel: gpText('删除', 'Delete'),
+async function removeEntry(entryId: string): Promise<void> {
+  await mutateEntries((entries) => {
+    const i = entries.findIndex((x) => x.id === entryId);
+    if (i !== -1) entries.splice(i, 1);
   });
-  if (!ok) return;
-  await gpStore.deleteGroup(def.id);
-  gpSelectedId = null;
-  gpDef = null;
-  await gpRefreshAll();
+  pushGroupOp('remove', entryId);
 }
 
-async function gpToggleLock(entry: GroupEntry): Promise<void> {
-  if (!gpDef) return;
-  const cur = gpDef.entries.find((e) => e.id === entry.id);
-  if (!cur) return;
-  cur.locked = !cur.locked;
-  await gpSave(gpDef); // 锁定只影响回流，无需推浏览器
+/** groups 视图头部提示（抓取失败 / 未选组），2 秒后自行隐藏 */
+function showGpHeadHint(text: string): void {
+  const hint = $('#gp-head-hint');
+  hint.textContent = text;
+  hint.hidden = false;
+  setTimeout(() => {
+    hint.hidden = true;
+  }, 2000);
 }
 
-async function gpRemoveEntry(entryId: string): Promise<void> {
-  if (!gpDef) return;
-  gpDef.entries = gpDef.entries.filter((e) => e.id !== entryId);
-  await gpSave(gpDef, 'remove', entryId);
-}
-
-/** 回车/点击：把书签 URL 追加到当前组末尾（多 URL 走二级菜单选） */
-function gpPick(b: ListBookmark): void {
-  if (!gpSelectedId || !gpDef) return;
-  const urls = b.urls.map((u) => u.url);
-  if (urls.length === 0) return;
-  if (urls.length === 1) {
-    void gpAppend(urls[0]!, b);
-    return;
-  }
-  showSubmenu(b, (url) => void gpAppend(url, b));
-}
-
-async function gpAppend(rawUrl: string, b: ListBookmark): Promise<void> {
-  if (!gpDef) return;
-  const url = /^[a-z][a-z0-9+.-]*:/i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+/** 追加条目（组末尾）；无 scheme 的输入补 https://。bookmarkId 存在时刷新 lastUsedAt。 */
+async function appendEntry(input: { url: string; title: string }, bookmarkId?: string): Promise<void> {
+  const url = /^[a-z][a-z0-9+.-]*:/i.test(input.url) ? input.url : `https://${input.url}`;
   const entry: GroupEntry = {
     id: crypto.randomUUID(),
     url,
-    title: b.title.trim() || url,
+    title: input.title.trim() || url,
     locked: false,
   };
-  gpDef.entries.push(entry);
-  await gpSave(gpDef, 'add', entry.id);
-  // 用法信号：刷新 lastUsedAt（锁定态 core 拒绝 → 忽略；组操作仍成立）
-  b.last_used_at = Date.now();
-  void client.touch(b.bookmark_id).catch(() => {});
-  gpRenderResults();
+  await mutateEntries((entries) => {
+    entries.push(entry);
+  });
+  pushGroupOp('add', entry.id);
+  if (bookmarkId) {
+    // 用法信号：刷新 lastUsedAt（锁定态 core 拒绝 → 忽略；组操作仍成立）
+    void client.touch(bookmarkId).catch(() => {});
+    const b = all.find((x) => x.bookmark_id === bookmarkId);
+    if (b) b.last_used_at = Date.now();
+    renderGpResults();
+  }
 }
+
+// ---- +add tab：二选一菜单（手动输入 / 抓取当前标签页） ----
+
+const addMenuOpen = (): boolean => !$('#gp-add-menu').hidden;
+
+function closeAddMenu(): void {
+  $('#gp-add-menu').hidden = true;
+  closeAddForm();
+}
+
+function openAddMenu(): void {
+  closeEditGroupForm();
+  $('#gp-add-menu').hidden = false;
+}
+
+let addFormEl: HTMLDivElement | null = null;
+const addFormOpen = (): boolean => addFormEl !== null;
+
+function openAddForm(): void {
+  closeAddForm();
+  const form = el('div', 'gp-add-form');
+  const url = el('input', 'input') as HTMLInputElement;
+  url.placeholder = gpText('页面 URL', 'Page URL');
+  const title = el('input', 'input') as HTMLInputElement;
+  title.placeholder = gpText('标题（可空）', 'Title (optional)');
+  const ok = el('button', 'btn btn-primary btn-sm', '✓');
+  const submit = () => {
+    if (!url.value.trim()) {
+      url.style.borderColor = 'var(--danger)';
+      return;
+    }
+    void appendEntry({ url: url.value, title: title.value });
+  };
+  ok.addEventListener('click', submit);
+  for (const input of [url, title]) {
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submit();
+      }
+    });
+  }
+  const cancel = el('button', 'btn btn-ghost btn-sm', '✕');
+  cancel.addEventListener('click', closeAddForm);
+  form.append(url, title, ok, cancel);
+  $('#gp-entries').prepend(form);
+  addFormEl = form;
+  url.focus();
+}
+
+function closeAddForm(): void {
+  addFormEl?.remove();
+  addFormEl = null;
+}
+
+/** 抓取浏览器当前活动标签：优先弹窗来源窗口，回退最近正常窗口 */
+async function grabCurrentTab(): Promise<void> {
+  let tab: { url?: string; title?: string } | undefined;
+  const src = (await browser.storage.session.get('launcherSource')).launcherSource as
+    | { windowId?: number }
+    | undefined;
+  if (src?.windowId !== undefined) {
+    [tab] = await browser.tabs.query({ active: true, windowId: src.windowId });
+  }
+  if (!tab) {
+    // wui 自身是 popup 窗口，正常窗口里的活动标签即用户来源页
+    const extRoot = (browser.runtime.getURL as (path: string) => string)('');
+    for (const w of await browser.windows.getAll({ windowTypes: ['normal'] })) {
+      if (w.id === undefined) continue;
+      const [t] = await browser.tabs.query({ active: true, windowId: w.id });
+      if (t?.url && !t.url.startsWith(extRoot)) {
+        tab = t;
+        break;
+      }
+    }
+  }
+  if (!tab?.url) {
+    showGpHeadHint(gpText('找不到来源标签页', 'No source tab found'));
+    return;
+  }
+  await appendEntry({ url: tab.url, title: tab.title ?? tab.url });
+}
+
+// ---- 长按拖动排序（400ms 长按浮起，空档随指针滑动，松手吸附落位） ----
+
+const DRAG_HOLD_MS = 400;
+/** 长按未成立时指针移动超过这个距离就放弃拖动，避免误触 */
+const DRAG_CANCEL_PX = 8;
+/** 松手后卡片滑回落点的时长 */
+const DRAG_DROP_MS = 140;
+
+type DragAxis = 'x' | 'y';
+
+/** 拖起时的槽位：卡片脱离文档流后，其余卡片在流里的起点 / 中点 / 沿轴尺寸（视口坐标） */
+interface DragSlot {
+  item: HTMLElement;
+  start: number;
+  center: number;
+  size: number;
+}
+
+/** 拖动中：浮起的卡片 + 其余卡片在文档流里的槽位 */
+interface SortDrag {
+  item: HTMLElement;
+  box: HTMLElement;
+  axis: DragAxis;
+  /** 被拖卡片拖起前的内联样式：chips 的组色背景/文字色不能在这一步丢掉 */
+  originalStyle: string;
+  slots: DragSlot[];
+  /** 卡片的固定定位基准点与尺寸（视口坐标） */
+  baseLeft: number;
+  baseTop: number;
+  width: number;
+  height: number;
+  /** 抓取点相对卡片左上角的偏移：卡片跟随指针时保持这个偏移 */
+  grabX: number;
+  grabY: number;
+  /** 沿轴占位（尺寸 + 外边距 + 容器 gap）= 空档宽度 = 让位位移 */
+  pitch: number;
+  /** 记录槽位时的容器滚动量：拖动中滚轮滚动容器时用差值修正槽位 */
+  scrollPos: number;
+  gap: number;
+}
+
+/** 卡片沿轴外边距（条目 = margin-bottom；chips = 0） */
+const axisMargin = (node: HTMLElement, axis: DragAxis) =>
+  parseFloat(axis === 'x' ? getComputedStyle(node).marginRight : getComputedStyle(node).marginBottom) || 0;
+
+/** 容器沿轴 gap（条目 = normal → 0；chips = column-gap） */
+const axisGap = (box: HTMLElement, axis: DragAxis) =>
+  parseFloat(axis === 'x' ? getComputedStyle(box).columnGap : getComputedStyle(box).rowGap) || 0;
+
+/** 空档落在第 gap 个槽位：它后面的卡片沿轴移一个 pitch 让位（有过渡，看起来是滑动） */
+function setSortDragGap(drag: SortDrag, gap: number): void {
+  if (gap === drag.gap) return;
+  drag.gap = gap;
+  const move = drag.axis === 'x' ? 'translateX' : 'translateY';
+  drag.slots.forEach((slot, k) => {
+    slot.item.style.transform = k >= gap ? `${move}(${drag.pitch}px)` : '';
+  });
+}
+
+function beginSortDrag(
+  item: HTMLElement,
+  box: HTMLElement,
+  itemSelector: string,
+  axis: DragAxis,
+  x: number,
+  y: number,
+): SortDrag | null {
+  const rect = item.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const items = [...box.querySelectorAll<HTMLElement>(itemSelector)];
+  const origin = items.indexOf(item);
+  if (origin < 0) return null;
+  const drag: SortDrag = {
+    item,
+    box,
+    axis,
+    originalStyle: item.style.cssText,
+    slots: [],
+    baseLeft: rect.left,
+    baseTop: rect.top,
+    width: rect.width,
+    height: rect.height,
+    grabX: Math.min(rect.width, Math.max(0, x - rect.left)),
+    grabY: Math.min(rect.height, Math.max(0, y - rect.top)),
+    pitch: (axis === 'x' ? rect.width : rect.height) + axisMargin(item, axis) + axisGap(box, axis),
+    scrollPos: axis === 'x' ? box.scrollLeft : box.scrollTop,
+    gap: -1,
+  };
+  // 先钉在当前位置再离流：离流的一瞬间后面的卡片会挤上来，靠初始让位把它们按回原位
+  item.style.width = `${rect.width}px`;
+  item.style.left = `${rect.left}px`;
+  item.style.top = `${rect.top}px`;
+  item.classList.add('dragging');
+  // 离流后再读槽位：此时是压缩后的文档流位置，后续只写 transform，不再重读
+  drag.slots = items
+    .filter((it) => it !== item)
+    .map((it) => {
+      const b = it.getBoundingClientRect();
+      return {
+        item: it,
+        start: axis === 'x' ? b.left : b.top,
+        center: axis === 'x' ? b.left + b.width / 2 : b.top + b.height / 2,
+        size: axis === 'x' ? b.width : b.height,
+      };
+    });
+  // 初始空档 = 原槽位（前面有几个卡片），视觉上坑还在原地
+  setSortDragGap(drag, origin);
+  // 下一帧才开过渡：初始让位若有动画，一长按整列会先滑一下
+  requestAnimationFrame(() => box.classList.add('dragging'));
+  return drag;
+}
+
+function moveSortDrag(drag: SortDrag, x: number, y: number): void {
+  const dx = x - drag.grabX - drag.baseLeft;
+  const dy = y - drag.grabY - drag.baseTop;
+  drag.item.style.transform = `translate(${dx}px, ${dy}px) scale(1.02)`;
+  // 用卡片中心的投影位置判定落点：抓在卡片边缘也不会一浮起就换槽位
+  const center = drag.axis === 'x'
+    ? drag.baseLeft + dx + drag.width / 2
+    : drag.baseTop + dy + drag.height / 2;
+  // 槽位是记录时的视口坐标；拖动中滚动容器时按滚动量修正
+  const scrolled = (drag.axis === 'x' ? drag.box.scrollLeft : drag.box.scrollTop) - drag.scrollPos;
+  setSortDragGap(drag, drag.slots.filter((s) => s.center - scrolled < center).length);
+}
+
+/** 松手：卡片滑到空档处，然后落位写回顺序（其余卡片的让位位移同步清零，视觉上不跳） */
+function endSortDrag(drag: SortDrag, onDrop: () => void): void {
+  const { item, box, slots, gap, originalStyle } = drag;
+  const next = slots[gap]?.item ?? null;
+  // 落点取槽位在文档流里的起点，不读当前 rect：让位动画可能还在跑，实时 rect 会偏
+  const scrolled = (drag.axis === 'x' ? box.scrollLeft : box.scrollTop) - drag.scrollPos;
+  const lastSlot = slots[slots.length - 1];
+  const trailing = lastSlot ? axisMargin(lastSlot.item, drag.axis) + axisGap(box, drag.axis) : 0;
+  const target = gap < slots.length
+    ? slots[gap]!.start - scrolled
+    : lastSlot
+      ? lastSlot.start + lastSlot.size + trailing - scrolled
+      : (drag.axis === 'x' ? drag.baseLeft : drag.baseTop);
+  // 沿轴滑到落点；另一轴回到 0（横向拖 chip 抬手后竖直归位）
+  const dx = drag.axis === 'x' ? target - drag.baseLeft : 0;
+  const dy = drag.axis === 'y' ? target - drag.baseTop : 0;
+  let finished = false;
+  let timer = 0;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    item.removeEventListener('transitionend', onEnd);
+    box.classList.remove('dragging');
+    for (const slot of slots) slot.item.style.transform = '';
+    if (!item.isConnected) return; // 拖动期间面板被重渲染，DOM 已重建，无需落位
+    item.classList.remove('dragging');
+    item.style.cssText = originalStyle;
+    if (next?.isConnected) box.insertBefore(item, next);
+    else box.append(item);
+    onDrop();
+  };
+  const onEnd = (ev: TransitionEvent) => {
+    if (ev.target === item && ev.propertyName === 'transform') finish();
+  };
+  if (!item.isConnected) {
+    finish();
+    return;
+  }
+  item.addEventListener('transitionend', onEnd);
+  item.style.transition = `transform ${DRAG_DROP_MS}ms ease`;
+  item.style.transform = `translate(${dx}px, ${dy}px) scale(1)`;
+  timer = window.setTimeout(finish, DRAG_DROP_MS + 120); // transitionend 没来（如动画被禁用）时兜底
+}
+
+/** 给卡片挂上长按拖动：按钮/输入框上的按下不触发拖动 */
+function attachSortDrag(
+  item: HTMLElement,
+  box: HTMLElement,
+  itemSelector: string,
+  axis: DragAxis,
+  onDrop: () => void,
+  onStart?: () => void,
+): void {
+  item.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button, input')) return; // 按钮/表单不触发拖动
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let x = startX;
+    let y = startY;
+    let drag: SortDrag | null = null;
+    const timer = window.setTimeout(() => {
+      drag = beginSortDrag(item, box, itemSelector, axis, x, y);
+      if (!drag) return;
+      onStart?.();
+      try {
+        item.setPointerCapture(e.pointerId); // 指针拖出窗口也能收到 up，避免卡片卡在浮起态
+      } catch {
+        /* 合成事件没有真实 pointerId */
+      }
+    }, DRAG_HOLD_MS);
+    const detach = () => {
+      clearTimeout(timer);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    const onMove = (ev: PointerEvent) => {
+      x = ev.clientX;
+      y = ev.clientY;
+      if (drag) {
+        moveSortDrag(drag, x, y);
+        return;
+      }
+      // 长按还没成立就把指针拖走：按普通移动处理，不进入拖动
+      if (Math.hypot(x - startX, y - startY) > DRAG_CANCEL_PX) detach();
+    };
+    const onUp = () => {
+      const active = drag;
+      drag = null;
+      detach();
+      if (active) endSortDrag(active, onDrop);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
+}
+
+/** 拖动落点即新顺序：按 DOM 顺序重排 entries 并写回 */
+async function persistEntryOrder(): Promise<void> {
+  if (!selectedGroupDef) return;
+  const order = [...document.querySelectorAll<HTMLElement>('#gp-entries .gp-entry')].map(
+    (r) => r.dataset.id!,
+  );
+  selectedGroupDef.entries.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+  await gpStore.saveGroup(selectedGroupDef);
+  pushGroupOp('reorder');
+}
+
+/** chips 拖动落点即新顺序：按 DOM 顺序重写索引并写回；选中组不变 */
+async function persistGroupOrder(): Promise<void> {
+  const order = [...document.querySelectorAll<HTMLElement>('#gp-chips .gp-chip')].map(
+    (c) => c.dataset.id!,
+  );
+  const byId = new Map(groupIdx.map((g) => [g.id, g]));
+  groupIdx = order.map((id) => byId.get(id)).filter((g): g is GroupIndexEntry => !!g);
+  try {
+    await gpStore.reorderGroups(order);
+  } finally {
+    updateGroupAccents(); // 拖动期间连接线隐藏，落位后按新位置重画
+  }
+}
+
+// ---- 新建组 / 编辑组：内联表单（组名 140px + 单行 9 色 + ✓/✕） ----
+
+let newGroupColor: GroupColor = 'blue';
+
+const newGroupOpen = (): boolean => !$('#gp-new').hidden;
+
+/** 9 色圆点（新建组与编辑组共用）；onPick 只记录颜色，圆点选中态由本函数切换 */
+function renderGroupColorDots(
+  box: HTMLElement,
+  selected: GroupColor,
+  onPick: (c: GroupColor) => void,
+): void {
+  box.innerHTML = '';
+  for (const c of GROUP_COLORS) {
+    const dot = el('button', `gp-dot${c === selected ? ' on' : ''}`);
+    dot.style.background = `var(${GROUP_COLOR_VARS[c]})`;
+    dot.title = c;
+    dot.setAttribute('aria-pressed', String(c === selected));
+    dot.addEventListener('click', () => {
+      box.querySelectorAll('.gp-dot').forEach((d) => {
+        d.classList.toggle('on', d === dot);
+        d.setAttribute('aria-pressed', String(d === dot));
+      });
+      onPick(c);
+    });
+    box.append(dot);
+  }
+}
+
+function openNewGroupForm(): void {
+  closeEditGroupForm();
+  $('#gp-add').hidden = true;
+  $('#gp-new').hidden = false;
+  const name = $('#gp-new-name') as HTMLInputElement;
+  name.value = '';
+  name.placeholder = gpText('组名', 'Group name');
+  name.style.borderColor = '';
+  renderGroupColorDots($('#gp-new-colors'), newGroupColor, (c) => {
+    newGroupColor = c;
+  });
+  name.focus();
+}
+
+function closeNewGroupForm(): void {
+  $('#gp-new').hidden = true;
+  $('#gp-add').hidden = false;
+}
+
+// ---- 编辑选中组：管理栏头部内联表单（组名 + 9 色 + ✓/✕，与 ＋标签组 同构） ----
+
+let editGroupColor: GroupColor = 'blue';
+const editGroupOpen = (): boolean => !$('#gp-edit').hidden;
+
+function openEditGroupForm(): void {
+  const sel = groupIdx.find((g) => g.id === selectedGroupId);
+  if (!sel) return;
+  closeNewGroupForm();
+  closeAddMenu();
+  $('#gp-head-row').classList.add('editing'); // 隐去左侧按钮/提示，让表单从 ✎ 向左占满本行
+  $('#gp-edit').hidden = false;
+  $('#gp-edit-group').title = gpText('编辑此标签组', 'Edit this tab group');
+  editGroupColor = sel.color;
+  const name = $('#gp-edit-name') as HTMLInputElement;
+  name.value = sel.title;
+  name.placeholder = gpText('组名', 'Group name');
+  name.style.borderColor = '';
+  renderGroupColorDots($('#gp-edit-colors'), editGroupColor, (c) => {
+    editGroupColor = c;
+  });
+  name.focus();
+  name.select();
+}
+
+function closeEditGroupForm(): void {
+  $('#gp-edit').hidden = true;
+  $('#gp-head-row').classList.remove('editing');
+}
+
+async function confirmEditGroup(): Promise<void> {
+  const sel = groupIdx.find((g) => g.id === selectedGroupId);
+  if (!sel) return;
+  const name = $('#gp-edit-name') as HTMLInputElement;
+  const title = name.value.trim();
+  if (!title) {
+    name.style.borderColor = 'var(--danger)';
+    name.focus();
+    return;
+  }
+  const def = await gpStore.getGroup(sel.id);
+  if (!def) return;
+  def.title = title;
+  def.color = editGroupColor;
+  await gpStore.saveGroup(def);
+  closeEditGroupForm();
+  await renderGroupsView();
+  pushGroupOp('update'); // 组已打开时同步 chrome 组标题/颜色
+}
+
+async function confirmNewGroup(): Promise<void> {
+  const name = $('#gp-new-name') as HTMLInputElement;
+  try {
+    const g = await gpStore.addGroup({ title: name.value, color: newGroupColor });
+    closeNewGroupForm();
+    await renderGroupsView();
+    selectGroup(g.id);
+  } catch {
+    name.style.borderColor = 'var(--danger)'; // 组名为空
+  }
+}
+
+const gpFormOpen = (): boolean => newGroupOpen() || editGroupOpen() || addMenuOpen() || addFormOpen();
+
+function gpCloseForm(): void {
+  closeNewGroupForm();
+  closeEditGroupForm();
+  closeAddMenu(); // 内含 closeAddForm
+}
+
+async function deleteSelectedGroup(): Promise<void> {
+  const sel = groupIdx.find((g) => g.id === selectedGroupId);
+  if (!sel) return;
+  const ok = await confirmDialog({
+    title: gpText(`删除标签组「${sel.title}」？`, `Delete tab group “${sel.title}”?`),
+    body: gpText(
+      '将删除该组的条目快照与打开态映射；浏览器里已有的标签不会被关闭。',
+      'The group snapshot and open-state mapping will be deleted. Tabs already open in the browser stay open.',
+    ),
+    okLabel: gpText('删除', 'Delete'),
+  });
+  if (!ok || sel.id !== selectedGroupId) return; // 等待期间选中已变化
+  closeEditGroupForm();
+  await gpStore.deleteGroup(sel.id);
+  selectedGroupId = null; // 选中回退到 lastOpened / 第一个组
+  await renderGroupsView();
+}
+
+// ---- groups 右栏：书签搜索（只列 urls 非空的 active 条目） ----
+
+let gpQuery = '';
+let gpFiltered: ListBookmark[] = [];
+let gpSelectedId: string | null = null;
 
 function gpFilteredList(): ListBookmark[] {
   return filterBookmarks(all, gpQuery).filter(
-    (b) => b.status === 'active' && b.urls.length > 0,
+    (b) => b.status === 'active' && b.urls.length > 0 && matchTagLinkFilters(b),
   );
 }
 
-function gpRenderResults(): void {
-  gpMatches = gpFilteredList();
+function renderGpResults(): void {
+  gpFiltered = gpFilteredList();
   const box = $('#gp-results');
   box.innerHTML = '';
-  if (gpMatches.length === 0) {
-    box.append(el('div', 'empty', gpText('无匹配书签', 'No matching bookmarks')));
+  if (!gpFiltered.some((e) => e.bookmark_id === gpSelectedId)) {
+    gpSelectedId = gpFiltered[0]?.bookmark_id ?? null;
+  }
+  for (const e of gpFiltered) {
+    const row = el('div', `gp-result${e.bookmark_id === gpSelectedId ? ' selected' : ''}`);
+    row.dataset.id = e.bookmark_id;
+    if (e.urls[0]) {
+      const fav = el('img', 'favicon');
+      fav.src = faviconUrl(e.urls[0].url);
+      fav.alt = '';
+      row.append(fav);
+    }
+    const main = el('div', 'gp-result-main');
+    main.append(
+      el('span', 'gp-result-title', e.title),
+      el('span', 'gp-result-url mono', e.urls.map((u) => u.url).join('  ')),
+    );
+    row.append(main);
+    row.addEventListener('click', () => pickGpEntry(e));
+    box.append(row);
+  }
+}
+
+function moveGpSelection(delta: number): void {
+  if (gpFiltered.length === 0) return;
+  const cur = gpFiltered.findIndex((e) => e.bookmark_id === gpSelectedId);
+  const next = Math.min(gpFiltered.length - 1, Math.max(0, (cur === -1 ? 0 : cur) + delta));
+  gpSelectedId = gpFiltered[next]!.bookmark_id;
+  renderGpResults();
+  document
+    .querySelector(`#gp-results .gp-result[data-id="${gpSelectedId}"]`)
+    ?.scrollIntoView({ block: 'nearest' });
+}
+
+/** 回车/点击：把书签页面追加到当前选中组末尾（多 URL 进二级菜单选 URL） */
+function pickGpEntry(entry: ListBookmark): void {
+  if (!selectedGroupId) {
+    showGpHeadHint(gpText('先在上方选择一个标签组', 'Select a tab group first'));
     return;
   }
-  if (gpResultIdx >= gpMatches.length) gpResultIdx = 0;
-  gpMatches.forEach((b, i) => {
-    const row = el('div', `gp-result${i === gpResultIdx ? ' on' : ''}`);
-    row.append(
-      el('span', 'gp-result-title', b.title),
-      el('span', 'gp-result-url mono', b.urls[0]!.url),
-    );
-    row.addEventListener('click', () => gpPick(b));
-    box.append(row);
-  });
+  const urls = entry.urls.map((u) => u.url);
+  if (urls.length === 0) return;
+  if (urls.length <= 1) {
+    void appendEntry({ url: urls[0]!, title: entry.title }, entry.bookmark_id);
+  } else {
+    showSubmenu(entry, (url) => void appendEntry({ url, title: entry.title }, entry.bookmark_id));
+  }
 }
 
-function gpMoveResult(delta: number): void {
-  if (gpMatches.length === 0) return;
-  gpResultIdx = Math.min(gpMatches.length - 1, Math.max(0, gpResultIdx + delta));
-  gpRenderResults();
-  document.querySelector('#gp-results .gp-result.on')?.scrollIntoView({ block: 'nearest' });
+function pickGpSelected(): void {
+  const entry = gpFiltered.find((e) => e.bookmark_id === gpSelectedId);
+  if (entry) pickGpEntry(entry);
 }
 
-function gpMoveChip(delta: number): void {
-  if (gpIndex.length === 0) return;
-  const cur = gpIndex.findIndex((g) => g.id === gpSelectedId);
-  const next = Math.min(gpIndex.length - 1, Math.max(0, (cur === -1 ? 0 : cur) + delta));
-  const id = gpIndex[next]!.id;
-  if (id !== gpSelectedId) void gpSelect(id);
-}
-
-/** 回车打开组：SW 按快照重建 chrome 组并关掉本弹窗 */
-function gpOpenSelected(): void {
-  if (!gpSelectedId) return;
-  void browser.runtime
-    .sendMessage({ type: 'vipper:open-group', groupId: gpSelectedId })
-    .catch(() => {});
-}
-
-function gpCloseForm(): void {
-  gpNewFormOpen = false;
-  gpRenameOpen = false;
-  void gpRenderMain();
-}
-
+/**
+ * groups 键盘流：`/` 把光标送进搜索框、`Ctrl+/` 送回 chips；chips 上 ←/→ 移动选中；Esc 逐层退出。
+ * 判定层在 lib/wui-keys.ts（groupsKey），表单/菜单打开时输入不劫持。
+ */
 function handleGroupsKey(e: KeyboardEvent): void {
-  if (gpFormOpen()) return; // 表单输入不劫持（Esc 由 resolveEscape 处理）
-  const action = groupsKey(e, {
-    searchFocused: document.activeElement?.id === 'gp-search',
-  });
+  if (gpFormOpen()) return; // 表单输入不劫持（Esc 由 resolveEscape 统一处理）
+  const search = $('#gp-search') as HTMLInputElement;
+  const action = groupsKey(e, { searchFocused: document.activeElement === search });
   if (!action) return;
   switch (action.type) {
     case 'move-chip':
-      gpMoveChip(action.delta);
+      moveGroupSelection(action.delta);
       break;
     case 'open-group':
-      gpOpenSelected();
+      openSelectedGroup();
       break;
     case 'focus-search':
-      $('#gp-search').focus();
+      search.focus();
       break;
     case 'blur-search':
-      ($('#gp-search') as HTMLInputElement).blur();
+      search.blur();
       break;
     case 'move-result':
-      gpMoveResult(action.delta);
+      moveGpSelection(action.delta);
       break;
-    case 'pick-result': {
-      const picked = gpMatches[gpResultIdx];
-      if (picked) gpPick(picked);
+    case 'pick-result':
+      pickGpSelected();
       break;
-    }
   }
   e.preventDefault();
 }
 
+function moveGroupSelection(delta: number): void {
+  if (groupIdx.length === 0) return;
+  const cur = groupIdx.findIndex((g) => g.id === selectedGroupId);
+  const next = Math.min(groupIdx.length - 1, Math.max(0, (cur === -1 ? 0 : cur) + delta));
+  selectGroup(groupIdx[next]!.id);
+}
+
+/** 回车打开组：SW 按快照重建 chrome 组并关掉本弹窗 */
+function openSelectedGroup(): void {
+  if (!selectedGroupId) return;
+  void browser.runtime
+    .sendMessage({ type: 'vipper:open-group', groupId: selectedGroupId })
+    .catch(() => {});
+}
+
+// ---- 静态 DOM 事件接线（与 vipper 同构） ----
+
+$('#gp-del-group').append(svgIcon('trash'));
+$('#gp-del-group').addEventListener('click', () => void deleteSelectedGroup());
+$('#gp-edit-group').addEventListener('click', () => {
+  if (editGroupOpen()) closeEditGroupForm();
+  else openEditGroupForm();
+});
+$('#gp-edit-cancel').addEventListener('click', closeEditGroupForm);
+$('#gp-edit-ok').addEventListener('click', () => void confirmEditGroup());
+$('#gp-edit-name').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    void confirmEditGroup();
+  }
+});
+$('#gp-add').addEventListener('click', openNewGroupForm);
+$('#gp-add-tab').addEventListener('click', () => {
+  if (addMenuOpen()) closeAddMenu();
+  else openAddMenu();
+});
+$('#gp-add-manual').addEventListener('click', () => {
+  $('#gp-add-menu').hidden = true;
+  openAddForm();
+});
+$('#gp-add-grab').addEventListener('click', () => {
+  $('#gp-add-menu').hidden = true;
+  void grabCurrentTab();
+});
+$('#gp-new-cancel').addEventListener('click', closeNewGroupForm);
+$('#gp-new-ok').addEventListener('click', () => void confirmNewGroup());
+$('#gp-new-name').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    void confirmNewGroup();
+  }
+});
+$('#gp-chips').addEventListener('scroll', updateGroupAccents);
+window.addEventListener('resize', updateGroupAccents);
 $('#gp-search').addEventListener('input', (e) => {
   gpQuery = (e.target as HTMLInputElement).value;
-  gpResultIdx = 0;
-  gpRenderResults();
+  renderGpResults();
 });
 
-// SW 回流通知（M29）：浏览器侧改写当前组时刷新 chips + 面板
+/** groups 视图入口：初始化选中（lastOpened / 第一个组）后整页渲染 */
+async function gpEnterView(): Promise<void> {
+  if (!gpInitialized) {
+    gpInitialized = true;
+    const last = await gpStore.getLastOpenedGroupId();
+    groupIdx = await gpStore.listGroups();
+    selectedGroupId = (groupIdx.some((g) => g.id === last) ? last : groupIdx[0]?.id) ?? null;
+  }
+  await renderGroupsView();
+  // 标签组是纯本地状态（spec story 18）：锁定态不拦，直接可操作
+  if (gateMode === 'unlock') overlay.hidden = true;
+}
+
+// SW 回流通知（M29）：浏览器侧改写组时刷新 chips + 面板
 browser.runtime.onMessage.addListener((message) => {
   if (message?.type !== 'vipper:group-synced' || typeof message.groupId !== 'string') {
     return undefined;
   }
-  const groupId = message.groupId as string;
-  void (async () => {
-    gpIndex = await gpStore.listGroups();
-    if (groupId === gpSelectedId) gpDef = await gpStore.getGroup(groupId);
-    gpRenderChips();
-    await gpRenderMain();
-  })();
+  void renderGroupsView();
   return undefined;
 });
 
@@ -2923,7 +3400,7 @@ class DomView implements ManageView {
     if (!mainReady) return;
     renderFilterPops();
     renderResults();
-    gpRenderResults(); // groups 搜索栏与书签列表同源
+    renderGpResults(); // groups 搜索栏与书签列表同源
     if (!editing) void renderDetail();
     renderSettingsTags();
     renderSettingsLinks();

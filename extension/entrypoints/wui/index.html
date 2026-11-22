@@ -142,24 +142,83 @@
       </div>
     </div>
 
-    <!-- groups 视图（wui.html#groups）：chips 行（←/→ 选中，回车打开）+ 管理
-         面板（#groups-mount，纯扩展本地状态，保险库锁定态可用）+ 书签搜索栏 -->
-    <div class="page" id="page-groups">
-      <div class="toolbar gp-chips" id="gp-chips"></div>
-      <div class="gp-body">
-        <div class="gp-main" id="groups-mount"></div>
-        <div class="gp-side">
-          <input
-            class="input"
-            id="gp-search"
-            type="text"
-            placeholder="搜索书签加入当前组…（/）"
-            data-zh-ph="搜索书签加入当前组…（/）"
-            data-en-ph="Search bookmarks to add to the group… (/)"
-          />
+    <!-- groups 视图（Feature 3：标签组管理页，hash #groups 进入；
+         vipper entrypoints/wui/index.html 的同构移植） -->
+    <div class="page-groups" id="page-groups">
+      <!-- 顶部 chips 行：占满整行，行尾 = 新建按钮 -->
+      <div class="gp-chips-row">
+        <div class="gp-chips" id="gp-chips"></div>
+        <div id="gp-new" hidden>
+          <input class="input" id="gp-new-name" type="text" />
+          <div id="gp-new-colors"></div>
+          <button class="btn btn-primary btn-sm" id="gp-new-ok">✓</button>
+          <button class="btn btn-ghost btn-sm" id="gp-new-cancel">✕</button>
+        </div>
+        <button class="btn btn-primary" id="gp-add" data-zh="＋ 标签组" data-en="＋ Tab Group">
+          ＋ 标签组
+        </button>
+      </div>
+
+      <!-- 下方左右平分：左 = 选中组管理栏，右 = 书签搜索栏；两栏顶边平齐 -->
+      <div class="gp-main">
+        <div class="gp-left">
+          <div class="gp-panel" id="gp-panel">
+            <div class="gp-panel-head">
+              <div class="gp-head-row" id="gp-head-row">
+                <button class="btn btn-ghost btn-sm" id="gp-add-tab" data-zh="＋ 添加页面" data-en="＋ Add Tab">
+                  ＋ 添加页面
+                </button>
+                <span class="gp-head-hint" id="gp-head-hint" hidden></span>
+                <div class="gp-head-actions">
+                  <div id="gp-edit" hidden>
+                    <input class="input" id="gp-edit-name" type="text" />
+                    <div id="gp-edit-colors"></div>
+                    <button class="btn btn-primary btn-sm" id="gp-edit-ok">✓</button>
+                    <button class="btn btn-ghost btn-sm" id="gp-edit-cancel">✕</button>
+                  </div>
+                  <button class="icon-btn gp-edit-group" id="gp-edit-group" hidden>✎</button>
+                  <button class="icon-btn gp-del-group" id="gp-del-group" hidden></button>
+                </div>
+              </div>
+              <div id="gp-add-menu" hidden>
+                <button class="btn btn-ghost btn-sm" id="gp-add-manual" data-zh="✎ 手动输入 URL" data-en="✎ Enter URL">
+                  ✎ 手动输入 URL
+                </button>
+                <button class="btn btn-ghost btn-sm" id="gp-add-grab" data-zh="⇩ 抓取当前标签页" data-en="⇩ Grab current tab">
+                  ⇩ 抓取当前标签页
+                </button>
+              </div>
+            </div>
+            <div class="gp-entries" id="gp-entries"></div>
+          </div>
+        </div>
+        <div class="gp-right">
+          <div class="gp-filter-row">
+            <input
+              class="input"
+              id="gp-search"
+              type="text"
+              placeholder="搜索书签，回车加入当前组…"
+              data-zh-ph="搜索书签，回车加入当前组…"
+              data-en-ph="Search bookmarks, Enter to add…"
+            />
+            <details class="msel" id="gp-tag-filter">
+              <summary>TAGS ▾</summary>
+              <div class="msel-pop pop-row" id="gp-tag-filter-pop"></div>
+            </details>
+            <details class="msel" id="gp-link-filter">
+              <summary>LINS ▾</summary>
+              <div class="msel-pop" id="gp-link-filter-pop"></div>
+            </details>
+          </div>
           <div class="gp-results" id="gp-results"></div>
         </div>
       </div>
+
+      <!-- 连接折线覆盖层：路径由 updateGroupAccents 计算，stroke 跟随选中组颜色 -->
+      <svg class="gp-link" id="gp-link" aria-hidden="true" hidden>
+        <polyline id="gp-link-path" fill="none" stroke-width="1" stroke-linejoin="miter" />
+      </svg>
     </div>
 
     <script type="module" src="./main.ts"></script>
