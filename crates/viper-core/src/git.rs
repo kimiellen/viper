@@ -118,29 +118,16 @@ pub fn push(bin: &OsStr, dir: &Path) -> std::io::Result<GitOutput> {
 /// Deliberately filesystem-based, not a `git` invocation: the status
 /// query must work even when git is not installed (story 31 — the vault
 /// is fully functional without git), and the popup polls it.
+///
+/// `.git` is only ever a directory here: ADR-0002 mandates a single
+/// main branch with no worktrees, so the worktree-style `.git` pointer
+/// file is not a case viper supports.
 pub fn status(dir: &Path) -> (bool, Option<String>) {
     let dotgit = dir.join(".git");
-    let config = if dotgit.is_dir() {
-        dotgit.join("config")
-    } else if dotgit.is_file() {
-        // Worktree-style `.git` file: `gitdir: <path>`.
-        let Ok(pointer) = std::fs::read_to_string(&dotgit) else {
-            return (true, None);
-        };
-        let Some(path) = pointer.trim().strip_prefix("gitdir:") else {
-            return (true, None);
-        };
-        let path = path.trim();
-        let gitdir = if Path::new(path).is_absolute() {
-            Path::new(path).to_path_buf()
-        } else {
-            dir.join(path)
-        };
-        gitdir.join("config")
-    } else {
+    if !dotgit.is_dir() {
         return (false, None);
-    };
-    (true, read_origin_url(&config))
+    }
+    (true, read_origin_url(&dotgit.join("config")))
 }
 
 /// Extract `url` of `[remote "origin"]` from a git config file.
