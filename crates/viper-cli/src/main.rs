@@ -6,7 +6,11 @@
 //! read from stdin (one line); `get` prints the secret on stdout.
 //!
 //! Pairing (DESIGN.md §3; ADR-0003): every cli identity is `get-exposed`
-//! (get by 条目引用 only — no `list`, no management operations).
+//! (get by 条目引用 only — no `list`, no management operations). Pairing
+//! administration (`pairing list/approve/revoke`) is accepted from any
+//! same-UID local client regardless of pairing state: peercred already
+//! proves the local user, and the capability matrix is a management
+//! boundary, not a security boundary (ADR-0003).
 //!
 //! Every invocation: load (or generate) the long-term X25519 identity
 //! (private key 0600), connect to the core's UDS socket, run the
@@ -81,6 +85,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         // get-exposed (ADR-0003), so `list` can never succeed here — the
         // arm only forwards to the core for its clear capability error.
         Some("list") if args.len() == 1 => Request::List,
+        Some("pairing") if args.len() == 2 && args[1] == "list" => Request::ListClients,
         Some("pairing") if args.len() == 3 && args[1] == "approve" => Request::ApproveClient {
             fingerprint: args[2].clone(),
         },
@@ -117,6 +122,20 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 for r in b.records {
                     println!("{}/{}\t{}", b.bookmark_id, r.name, b.title);
                 }
+            }
+            Ok(())
+        }
+        // `pairing list`: one line per client — fingerprint, state,
+        // capability (`-` while pending), name.
+        Response::Clients { clients } => {
+            for c in clients {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    c.fingerprint,
+                    c.state,
+                    c.capability.as_deref().unwrap_or("-"),
+                    c.name
+                );
             }
             Ok(())
         }

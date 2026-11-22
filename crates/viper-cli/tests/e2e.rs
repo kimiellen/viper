@@ -278,7 +278,8 @@ fn cli_get_loop_with_pairing_and_capability_matrix() {
 fn pairing_revoke_via_cli_binary() {
     let rig = Rig::start();
     // A random client connects (registers pending). Revoke it via the cli
-    // binary — allowed during the first-run bootstrap (zero approved).
+    // binary — pairing admin works from any same-UID local client, both
+    // during the first-run bootstrap (zero approved)…
     let stranger = Identity::generate();
     assert!(matches!(
         viper_core::daemon::call(&rig.socket, &stranger, &Request::Status).unwrap(),
@@ -290,12 +291,22 @@ fn pairing_revoke_via_cli_binary() {
         "revoke failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // Once a client IS approved, the bootstrap closes and the (pending)
-    // cli identity can no longer administer pairing.
+    // …and after it (review fix 2, ticket 03): the pending cli identity
+    // still administers pairing — peercred already proved the local user;
+    // the capability matrix is a management boundary (ADR-0003). (The
+    // stranger reconnects first: the revoke above deleted its
+    // registration.)
+    assert!(matches!(
+        viper_core::daemon::call(&rig.socket, &stranger, &Request::Status).unwrap(),
+        Response::Error { .. }
+    ));
     rig.approve(&rig.shim.fingerprint());
     let out = rig.cli(&["pairing", "approve", &stranger.fingerprint()], "");
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("full client"));
+    assert!(
+        out.status.success(),
+        "post-bootstrap approve must work from the cli: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -319,4 +330,78 @@ fn cli_without_core_fails_clearly() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot reach viper-core"));
+}
+
+/// Review fix 2 (spec stories 20/24; tickets 03/13): after the shim is
+/// approved, pairing administration still works from the plain
+/// (never-approved) cli identity — `pairing list` discovers pending
+/// fingerprints, `pairing approve`/`revoke` succeed. Pairing admin is a
+/// management boundary, not a security boundary (ADR-0003); peercred
+/// already proved the same-UID local user.
+#[test]
+fn pairing_admin_from_a_plain_cli_identity() {
+    let rig = Rig::start();
+    // The shim connects first (registering pending), then the bootstrap
+    // approve runs through the cli binary — whose first connection also
+    // registers the cli identity as pending.
+    assert!(matches!(
+        rig.shim_call(&Request::Status),
+        Response::Error { .. }
+    ));
+    let out = rig.cli(&["pairing", "approve", &rig.shim.fingerprint()], "");
+    assert!(
+        out.status.success(),
+        "bootstrap approve: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `pairing list` (ticket 13) shows the approved shim (full) and the
+    // cli identity itself (pending).
+    let shim_fp = rig.shim.fingerprint();
+    let cli_fp = rig.cli_fingerprint();
+    let out = rig.cli(&["pairing", "list"], "");
+    assert!(
+        out.status.success(),
+        "pairing list: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("{shim_fp}\tapproved\tfull")),
+        "shim row: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("{cli_fp}\tpending\t-")),
+        "cli row: {stdout}"
+    );
+
+    // Post-bootstrap: the still-pending cli identity approves ITSELF…
+    let out = rig.cli(&["pairing", "approve", &cli_fp], "");
+    assert!(
+        out.status.success(),
+        "post-bootstrap approve: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = rig.cli(&["pairing", "list"], "");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("{cli_fp}\tapproved\tget-exposed")),
+        "cli row after approve: {stdout}"
+    );
+
+    // …and revokes again, effective immediately.
+    let out = rig.cli(&["pairing", "revoke", &cli_fp], "");
+    assert!(
+        out.status.success(),
+        "revoke: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = rig.cli(&["pairing", "list"], "");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // The approval is gone: the very list invocation re-registered the
+    // cli identity — as PENDING again (revocation took effect).
+    assert!(
+        stdout.contains(&format!("{cli_fp}\tpending\t-")),
+        "cli row after revoke: {stdout}"
+    );
 }

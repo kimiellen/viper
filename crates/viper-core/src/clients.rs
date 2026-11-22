@@ -126,6 +126,12 @@ impl ClientRegistry {
             .count()
     }
 
+    /// All registered clients, sorted by fingerprint (BTreeMap order) —
+    /// the `pairing list` projection.
+    pub fn list(&self) -> impl Iterator<Item = (&str, &ClientRecord)> {
+        self.clients.iter().map(|(fp, r)| (fp.as_str(), r))
+    }
+
     /// First-connect registration: unknown fingerprints enter as pending
     /// (DESIGN.md §3). Re-connecting pending clients may refresh their
     /// self-reported name; approved clients keep the approved record.

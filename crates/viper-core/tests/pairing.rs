@@ -115,16 +115,52 @@ fn pairing_capability_audit_lifecycle() {
     assert_eq!(clients["clients"][&shim_fp]["state"], "approved");
     assert_eq!(clients["clients"][&shim_fp]["capability"], "full");
 
-    // The bootstrap is closed: a random pending client cannot approve
-    // itself anymore (no silent access, spec story 20).
+    // Post-bootstrap pairing admin (review fix 2): approve/revoke/list are
+    // accepted from ANY same-UID local client — peercred already proves
+    // the local user and the capability matrix is a management boundary,
+    // not a security boundary (ADR-0003). A pending client can even
+    // approve itself — the equivalent of the user typing
+    // `viper-cli pairing approve <fp>`; story 20's "no silent access"
+    // still holds because SOMEONE must run the approve command.
     let mallory = Identity::generate();
+    assert_eq!(rig.approve(&mallory, &mallory.fingerprint()), Response::Ok);
+    // …and revoke again, effective immediately (story 24).
+    assert_eq!(
+        rig.call(
+            &mallory,
+            &Request::RevokeClient {
+                fingerprint: mallory.fingerprint()
+            }
+        ),
+        Response::Ok
+    );
     assert!(matches!(
-        rig.approve(&mallory, &mallory.fingerprint()),
+        rig.call(&mallory, &Request::Status),
         Response::Error {
-            code: ErrorCode::Forbidden,
+            code: ErrorCode::Pending,
             ..
         }
     ));
+
+    // `pairing list` (ticket 13): the registry is discoverable from any
+    // local client — fingerprints, names, states, capabilities.
+    let Response::Clients { clients } = rig.call(&mallory, &Request::ListClients) else {
+        panic!("list-clients must succeed for any local client")
+    };
+    let shim_info = clients
+        .iter()
+        .find(|c| c.fingerprint == shim_fp)
+        .expect("the shim is listed");
+    assert_eq!(shim_info.state, "approved");
+    assert_eq!(shim_info.capability.as_deref(), Some("full"));
+    // The revoked mallory is no longer approved (this very ListClients
+    // connection re-registered it — as pending again).
+    let mallory_info = clients
+        .iter()
+        .find(|c| c.fingerprint == mallory.fingerprint())
+        .expect("mallory re-registered on reconnect");
+    assert_eq!(mallory_info.state, "pending");
+    assert_eq!(mallory_info.capability, None);
 
     // Set up a vault through the full channel.
     assert_eq!(

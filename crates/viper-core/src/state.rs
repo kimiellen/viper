@@ -295,13 +295,25 @@ impl Core {
                 format!("clients.json failed to parse ({e}); fix it manually and restart the core"),
             );
         }
-        // Out-of-band pairing administration stays reachable for the
-        // first-run bootstrap; it carries its own authorization rule.
+        // Out-of-band pairing administration (list/approve/revoke) is
+        // reachable from ANY same-UID local client, regardless of pairing
+        // state or capability — before the pairing gate. Justification
+        // (review fix 2, ticket 03): the capability matrix is a
+        // MANAGEMENT boundary, not a security boundary (ADR-0003); every
+        // caller reaching this dispatch is already a verified same-UID
+        // local peer (the daemon checks peercred, DESIGN.md §3; same-UID
+        // malware is outside the threat model, §13). Requiring an
+        // approved `full` caller here added no security but made
+        // `viper-cli pairing approve/revoke` unusable after the
+        // bootstrap, because cli identities can only ever approve as
+        // `get-exposed`. The vault itself stays gated: everything below
+        // still requires an approved client.
         match request {
             Request::ApproveClient { fingerprint } => {
                 return self.approve_client(client, fingerprint)
             }
             Request::RevokeClient { fingerprint } => return self.revoke_client(client, fingerprint),
+            Request::ListClients => return self.list_clients(),
             _ => {}
         }
         // Pairing gate: pending (or unknown) clients get NOTHING.
@@ -472,7 +484,9 @@ impl Core {
             Request::ExportPlaintext => self.export_plaintext(client),
             Request::ImportPlaintext { json } => self.import_plaintext(client, json),
             Request::DestroyVault => self.destroy_vault(client),
-            Request::ApproveClient { .. } | Request::RevokeClient { .. } => {
+            Request::ApproveClient { .. }
+            | Request::RevokeClient { .. }
+            | Request::ListClients => {
                 unreachable!("handled above")
             }
         }
@@ -496,30 +510,37 @@ impl Core {
         }
     }
 
-    /// Out-of-band approval authorization (documented choice, ticket 03):
-    /// approve/revoke are accepted from an approved `full` client, or from
-    /// any local client while NO client is approved yet — the first-run
-    /// bootstrap, when the user runs `viper-cli pairing approve` before
-    /// anything is paired (DESIGN.md §3 首跑序列). This is a management
-    /// boundary, not a security boundary (ADR-0003): every caller here is
-    /// already a verified same-UID local peer.
-    fn pairing_admin_authorized(&self, caller: &str) -> bool {
-        self.clients.approved_count() == 0
-            || self.clients.capability_of(caller) == Some(Capability::Full)
+    /// List the pairing registry (`viper-cli pairing list`): fingerprints,
+    /// self-reported names, pairing states and bound capabilities, so the
+    /// user can discover pending fingerprints to approve.
+    fn list_clients(&self) -> Response {
+        Response::Clients {
+            clients: self
+                .clients
+                .list()
+                .map(|(fingerprint, record)| {
+                    viper_vault::wire::ClientInfo {
+                        fingerprint: fingerprint.to_string(),
+                        name: record.name.clone(),
+                        state: match record.state {
+                            clients::ClientState::Pending => "pending".to_string(),
+                            clients::ClientState::Approved => "approved".to_string(),
+                        },
+                        capability: record.capability.map(|c| match c {
+                            Capability::Full => "full".to_string(),
+                            Capability::GetExposed => "get-exposed".to_string(),
+                        }),
+                    }
+                })
+                .collect(),
+        }
     }
 
-    fn approve_client(&mut self, caller: &str, target: &str) -> Response {
-        if !self.pairing_admin_authorized(caller) {
-            return error(
-                ErrorCode::Forbidden,
-                "client approval requires an approved full client \
-                 (or the first-run bootstrap, before any client is approved)",
-            );
-        }
-        // Capability derivation (ADR-0003): only the shim's dedicated
-        // identity approves as `full`; everything else is `get-exposed`.
-        // Derived by the core from the shim.identity key file — never
-        // claimed by the caller.
+    /// Approve a registered client. The capability is derived by the
+    /// core from the shim.identity key file (ADR-0003) — never claimed
+    /// by the caller: only the shim's dedicated identity approves as
+    /// `full`; everything else is `get-exposed`.
+    fn approve_client(&mut self, _caller: &str, target: &str) -> Response {
         let shim = clients::shim_fingerprint(self.store.dir());
         let capability = if shim.as_deref() == Some(target) {
             Capability::Full
@@ -535,14 +556,7 @@ impl Core {
         }
     }
 
-    fn revoke_client(&mut self, caller: &str, target: &str) -> Response {
-        if !self.pairing_admin_authorized(caller) {
-            return error(
-                ErrorCode::Forbidden,
-                "client revocation requires an approved full client \
-                 (or the first-run bootstrap, before any client is approved)",
-            );
-        }
+    fn revoke_client(&mut self, _caller: &str, target: &str) -> Response {
         match self.clients.revoke(target) {
             Ok(true) => {
                 eprintln!("viper-core: revoked client {target}");
@@ -2119,42 +2133,63 @@ mod tests {
         ));
     }
 
+    /// Review fix 2 (spec stories 20/24, ticket 03): pairing admin
+    /// operations (approve/revoke/list) are accepted from ANY same-UID
+    /// local client — the capability matrix is a management boundary
+    /// (ADR-0003), and peercred already proved the caller is the local
+    /// user. Post-bootstrap, a plain unapproved/pending cli identity can
+    /// run `viper-cli pairing approve/revoke`; the vault itself stays
+    /// gated.
     #[test]
-    fn approve_requires_bootstrap_or_full_caller() {
+    fn pairing_admin_ops_accept_any_same_uid_local_client() {
         let (mut core, _dir, fp) = core_with_full_client();
-        // Bootstrap is closed (one approved client exists): a get-exposed
-        // or pending caller cannot approve.
+        // Register a pending cli client.
         core.register_client("cli-fp", "cli");
-        core.handle(
-            &Request::ApproveClient {
-                fingerprint: "cli-fp".into(),
-            },
-            &fp,
-        );
-        assert!(matches!(
+
+        // A PENDING caller approves the pending cli client (post-bootstrap:
+        // the shim is already approved as full). The approved capability
+        // is still derived by the core: cli → get-exposed.
+        assert_eq!(
             core.handle(
                 &Request::ApproveClient {
-                    fingerprint: "fp".into()
-                },
-                "cli-fp"
-            ),
-            Response::Error {
-                code: ErrorCode::Forbidden,
-                ..
-            }
-        ));
-        assert!(matches!(
-            core.handle(
-                &Request::ApproveClient {
-                    fingerprint: "fp".into()
+                    fingerprint: "cli-fp".into(),
                 },
                 "stranger"
             ),
-            Response::Error {
-                code: ErrorCode::Forbidden,
-                ..
-            }
-        ));
+            Response::Ok
+        );
+        assert!(
+            matches!(
+                get(&mut core, "cli-fp", "x/y"),
+                Response::Error {
+                    code: ErrorCode::NoVault | ErrorCode::Denied | ErrorCode::NotFound,
+                    ..
+                }
+            ),
+            "approved get-exposed, past the pairing gate"
+        );
+
+        // The now-get-exposed cli client can itself approve/revoke…
+        core.register_client("cli2-fp", "second cli");
+        assert_eq!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: "cli2-fp".into(),
+                },
+                "cli-fp"
+            ),
+            Response::Ok
+        );
+        assert_eq!(
+            core.handle(
+                &Request::RevokeClient {
+                    fingerprint: "cli2-fp".into(),
+                },
+                "cli-fp"
+            ),
+            Response::Ok
+        );
+
         // Approving an unknown fingerprint is not-found.
         assert!(matches!(
             core.handle(
@@ -2168,6 +2203,46 @@ mod tests {
                 ..
             }
         ));
+
+        // The pairing gate is untouched: a pending client still gets
+        // NOTHING outside pairing admin.
+        assert!(matches!(
+            core.handle(&Request::Status, "stranger"),
+            Response::Error {
+                code: ErrorCode::Pending,
+                ..
+            }
+        ));
+    }
+
+    /// `pairing list` projects the registry: fingerprints, names, states,
+    /// capabilities — and works from a pending caller (that is how the
+    /// user discovers pending fingerprints).
+    #[test]
+    fn pairing_list_shows_fingerprints_names_states_capabilities() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.register_client("pending-fp", "alice's cli");
+        let Response::Clients { mut clients } = core.handle(&Request::ListClients, "stranger")
+        else {
+            panic!("list-clients must succeed for any local client")
+        };
+        clients.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+        let mut expected = vec![
+            viper_vault::wire::ClientInfo {
+                fingerprint: "pending-fp".into(),
+                name: "alice's cli".into(),
+                state: "pending".into(),
+                capability: None,
+            },
+            viper_vault::wire::ClientInfo {
+                fingerprint: fp,
+                name: "test shim".into(),
+                state: "approved".into(),
+                capability: Some("full".into()),
+            },
+        ];
+        expected.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+        assert_eq!(clients, expected);
     }
 
     #[test]

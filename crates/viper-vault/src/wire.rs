@@ -92,16 +92,22 @@ pub enum Request {
     /// enumerating (spec story 21).
     List,
     /// Out-of-band pairing approval (DESIGN.md §3): approve a registered
-    /// fingerprint. Privileged local management request — accepted only
-    /// from an approved `full` client, or from any local client while no
-    /// client is approved yet (first-run bootstrap, when the user runs
-    /// `viper-cli pairing approve` before anything is paired). The bound
+    /// fingerprint. Pairing administration is accepted from ANY same-UID
+    /// local client, regardless of its pairing state or capability —
+    /// peercred already proves the caller is the local user, and the
+    /// capability matrix is a management boundary, not a security
+    /// boundary (ADR-0003; the vault itself stays gated). The bound
     /// capability is derived by the core (shim identity → `full`,
     /// anything else → `get-exposed`), never claimed by the caller.
     ApproveClient { fingerprint: String },
     /// Revoke a client: delete its fingerprint from `clients.json`,
     /// effective immediately. Same privilege rule as [`Request::ApproveClient`].
     RevokeClient { fingerprint: String },
+    /// List the pairing registry (fingerprints, names, states,
+    /// capabilities) so the user can discover pending fingerprints to
+    /// approve (`viper-cli pairing list`). Same privilege rule as
+    /// [`Request::ApproveClient`].
+    ListClients,
 
     // ── Bookmark CRUD (spec stories 11–13; ticket 06) ────────────────────
     // All management writes require an unlocked vault and the `full`
@@ -329,6 +335,9 @@ pub enum Response {
     Secret { reference: String, content: String },
     /// `list` succeeded; the vault's plaintext metadata (`full` only).
     List { bookmarks: Vec<ListBookmark> },
+    /// `list-clients` succeeded: the pairing registry (fingerprints,
+    /// names, states, capabilities) for `viper-cli pairing list`.
+    Clients { clients: Vec<ClientInfo> },
     /// `create-bookmark` succeeded; the new bookmark's immutable id.
     BookmarkCreated { bookmark_id: String },
     /// `create-record` succeeded; the record's 条目引用.
@@ -372,6 +381,20 @@ pub enum Response {
     Exported { json: String, exported_at: u64 },
     /// The request was rejected or failed.
     Error { code: ErrorCode, message: String },
+}
+
+/// One registered client in a [`Response::Clients`] listing (pairing
+/// registry mirror). `state` is `pending` or `approved`; `capability` is
+/// `full` or `get-exposed` and is present only once approved. Strings,
+/// not enums: the registry's types live in viper-core and this listing
+/// is a read-only projection for display/discovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub fingerprint: String,
+    pub name: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
 }
 
 /// A decrypted login credential as served by [`Response::Accounts`]
