@@ -36,6 +36,14 @@ pub const FLUSH_RETRY_ENV: &str = "VIPER_FLUSH_RETRY_MS";
 /// accepted boundary as [`KDF_PROFILE_ENV`].
 pub const TOKEN_TTL_ENV: &str = "VIPER_TOKEN_TTL_MS";
 
+/// Environment variable overriding the 自动归档 scheduler interval
+/// (milliseconds; default 24h). Test-only knob, same accepted boundary
+/// as [`KDF_PROFILE_ENV`].
+pub const AUTO_ARCHIVE_ENV: &str = "VIPER_AUTO_ARCHIVE_MS";
+
+/// Default 自动归档 interval: 24h.
+const AUTO_ARCHIVE_DEFAULT_MS: u64 = 24 * 3600 * 1000;
+
 /// Shared core plus the change condvar (§7.4 queueing): queued `get`
 /// waiters sleep on `changed`; EVERY handled request notifies (unlock,
 /// lock, prompt resolution, CRUD — any of them can release a waiter).
@@ -107,6 +115,24 @@ pub fn run_with_paths(
     std::thread::spawn(move || loop {
         std::thread::sleep(retry_interval);
         retry_core.lock_core().flush_if_dirty();
+    });
+
+    // 自动归档 scheduler (GLOSSARY): run at core startup and then every
+    // interval (default 24h; VIPER_AUTO_ARCHIVE_MS test knob, same
+    // accepted boundary as KDF_PROFILE_ENV). Archiving flips a plaintext
+    // status flag, so the startup run works while the vault is still
+    // locked; autoArchiveDays = 0 short-circuits inside the pass.
+    let archive_interval = std::env::var(AUTO_ARCHIVE_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(AUTO_ARCHIVE_DEFAULT_MS);
+    let archive_core = Arc::clone(&core);
+    std::thread::spawn(move || {
+        archive_core.lock_core().run_auto_archive();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(archive_interval));
+            archive_core.lock_core().run_auto_archive();
+        }
     });
 
     let socket_path = runtime_dir.join("core.sock");

@@ -410,6 +410,34 @@ impl Core {
                 name,
                 exposure,
             } => self.set_socket_exposure(bookmark_id, name, exposure),
+            Request::Touch { bookmark_id } => self.touch(bookmark_id),
+            Request::GetSettings => self.get_settings(),
+            Request::SetSettings { auto_archive_days } => self.set_settings(*auto_archive_days),
+            Request::ReadAudit { limit } => self.read_audit(*limit),
+            Request::CreateTag { name, color } => self.create_tag(name, color),
+            Request::UpdateTag { id, name, color } => self.update_tag(id, name, color),
+            Request::DeleteTag { id } => self.delete_tag(id),
+            Request::CreateLinkedInfo { name, value } => self.create_linked_info(name, value),
+            Request::UpdateLinkedInfo { id, name, value } => {
+                self.update_linked_info(id, name, value)
+            }
+            Request::DeleteLinkedInfo { id } => self.delete_linked_info(id),
+            // Account writes are NOT audited (secret READS only —
+            // consistent with save-login).
+            Request::CreateAccount {
+                bookmark_id,
+                username,
+                password,
+            } => self.create_account(bookmark_id, username, password),
+            Request::UpdateAccount {
+                bookmark_id,
+                username,
+                password,
+            } => self.update_account(bookmark_id, username, password),
+            Request::DeleteAccount {
+                bookmark_id,
+                username,
+            } => self.delete_account(bookmark_id, username),
             // Manual git sync (ADR-0002, spec stories 31–35): thin
             // wrappers only. These are management operations — the
             // capability matrix above already restricts them to `full`
@@ -440,6 +468,9 @@ impl Core {
                 let response = self.get_accounts(bookmark_id);
                 match &response {
                     Response::Accounts { accounts, .. } => {
+                        // Autofill is a use: refresh 使用 时间 (lastUsedAt,
+                        // GLOSSARY) — it drives 自动归档.
+                        self.touch_internal(bookmark_id);
                         for account in accounts {
                             // Audit reference shape (spec story 25 wants
                             // 条目引用-shaped references for secret reads):
@@ -989,6 +1020,482 @@ impl Core {
         }
     }
 
+    /// The explicit `touch` op: refresh 使用 时间 (`lastUsedAt`, GLOSSARY)
+    /// — the extension fires it when a bookmark is opened in the browser
+    /// or added to a tab group. A usage signal, not a content edit:
+    /// `updatedAt` is deliberately NOT bumped (vipper's saveBookmark bumps
+    /// both; viper reserves `updatedAt` for edits so 自动归档 bookkeeping
+    /// stays out of the modification timestamp). Write-through.
+    fn touch(&mut self, bookmark_id: &str) -> Response {
+        {
+            let unlocked = match self.unlocked_mut() {
+                Ok(u) => u,
+                Err(response) => return response,
+            };
+            let Some(bookmark) = unlocked
+                .vault
+                .bookmarks
+                .iter_mut()
+                .find(|b| b.id == bookmark_id)
+            else {
+                return error(
+                    ErrorCode::NotFound,
+                    format!("no bookmark with id {bookmark_id:?}"),
+                );
+            };
+            bookmark.last_used_at = now_ms();
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// Auto-touch on implicit use paths (`get`, `get-accounts`): same
+    /// refresh as [`Self::touch`], but a failed write is swallowed (it
+    /// marks the core dirty and the iron-rule-2 flush loop retries) —
+    /// bookkeeping must never turn a successful serve into an error.
+    fn touch_internal(&mut self, bookmark_id: &str) {
+        let touched = match &mut self.runtime {
+            Runtime::Unlocked(unlocked) => match unlocked
+                .vault
+                .bookmarks
+                .iter_mut()
+                .find(|b| b.id == bookmark_id)
+            {
+                Some(bookmark) => {
+                    bookmark.last_used_at = now_ms();
+                    true
+                }
+                None => false,
+            },
+            // get/get-accounts only serve from the unlocked state.
+            _ => false,
+        };
+        if touched {
+            let _ = self.write_through();
+        }
+    }
+
+    /// The vault.json settings key for the 自动归档 threshold (days, 0 =
+    /// off). Settings live in the vault and sync with it (confirmed
+    /// design).
+    const SETTINGS_AUTO_ARCHIVE_DAYS: &'static str = "autoArchiveDays";
+
+    /// The configured 自动归档 threshold in days (0 = off) in the current
+    /// vault state, if any vault exists.
+    fn auto_archive_days(&self) -> Option<u64> {
+        let vault = match &self.runtime {
+            Runtime::Locked(vault) => vault,
+            Runtime::Unlocked(u) => &u.vault,
+            Runtime::NoVault | Runtime::Corrupt(_) => return None,
+        };
+        Some(
+            vault
+                .settings
+                .get(Self::SETTINGS_AUTO_ARCHIVE_DAYS)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        )
+    }
+
+    /// `get-settings`: plaintext metadata, readable while locked (§7.4).
+    fn get_settings(&self) -> Response {
+        match self.auto_archive_days() {
+            Some(auto_archive_days) => Response::Settings { auto_archive_days },
+            None => match &self.runtime {
+                Runtime::NoVault => error(ErrorCode::NoVault, "no vault exists; create one first"),
+                Runtime::Corrupt(m) => error(
+                    ErrorCode::Corrupt,
+                    format!("vault is in the read-only error state: {m}"),
+                ),
+                // auto_archive_days() is Some in the vault states.
+                _ => unreachable!(),
+            },
+        }
+    }
+
+    /// `set-settings`: a vault write (unlocked only), write-through.
+    fn set_settings(&mut self, auto_archive_days: u64) -> Response {
+        {
+            let unlocked = match self.unlocked_mut() {
+                Ok(u) => u,
+                Err(response) => return response,
+            };
+            unlocked.vault.settings.insert(
+                Self::SETTINGS_AUTO_ARCHIVE_DAYS.to_string(),
+                auto_archive_days.into(),
+            );
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// One 自动归档 pass (GLOSSARY; vipper `autoArchive()` port): archive
+    /// (active → archived) every bookmark whose `lastUsedAt` is older
+    /// than `autoArchiveDays`. `0` = off and MUST short-circuit (with the
+    /// cutoff at `now`, the pass would archive everything).
+    ///
+    /// Runs in the locked state too — archiving flips a plaintext status
+    /// flag and needs no key — which is what allows the scheduler's
+    /// startup run (the vault boots locked). Write-through when anything
+    /// changed; every non-off run is audit-logged with the count as
+    /// `$auto-archive` (client `$core`). Returns the archived count.
+    pub fn run_auto_archive(&mut self) -> usize {
+        let Some(days) = self.auto_archive_days() else {
+            return 0;
+        };
+        if days == 0 {
+            return 0; // off: short-circuit BEFORE computing any cutoff
+        }
+        let cutoff = now_ms().saturating_sub(days.saturating_mul(86_400_000));
+        let vault = match &mut self.runtime {
+            Runtime::Locked(vault) => vault,
+            Runtime::Unlocked(u) => &mut u.vault,
+            Runtime::NoVault | Runtime::Corrupt(_) => return 0,
+        };
+        let mut archived = 0usize;
+        for bookmark in &mut vault.bookmarks {
+            if bookmark.status == BookmarkStatus::Active && bookmark.last_used_at < cutoff {
+                bookmark.status = BookmarkStatus::Archived;
+                archived += 1;
+            }
+        }
+        if archived > 0 {
+            // Iron rule 2: a failed write marks the core dirty and the
+            // flush loop retries; the scheduler must not fail over it.
+            let _ = self.write_through();
+        }
+        self.audit("$core", "$auto-archive", &format!("archived:{archived}"));
+        archived
+    }
+
+    /// `read-audit` (spec story 26): the rolling log's last `limit`
+    /// entries, newest first. A per-device security record — served in
+    /// any vault state; `full` capability only (the capability matrix
+    /// keeps get-exposed clients out).
+    fn read_audit(&self, limit: u32) -> Response {
+        Response::Audit {
+            entries: self
+                .audit
+                .latest(limit as usize)
+                .into_iter()
+                .map(|e| viper_vault::wire::AuditEntryInfo {
+                    time: e.time,
+                    client: e.client,
+                    reference: e.reference,
+                    result: e.result,
+                })
+                .collect(),
+        }
+    }
+
+    /// Create a global tag (management table). Tag names are globally
+    /// unique — `duplicate` on a clash (manual paths never dedup
+    /// silently, spec story 12 analog).
+    fn create_tag(&mut self, name: &str, color: &str) -> Response {
+        if name.is_empty() {
+            return error(ErrorCode::InvalidRequest, "tag name must be non-empty");
+        }
+        let id = viper_vault::model::new_uuid();
+        {
+            let unlocked = match self.unlocked_mut() {
+                Ok(u) => u,
+                Err(response) => return response,
+            };
+            if unlocked.vault.tags.iter().any(|t| t.name == name) {
+                return error(ErrorCode::Duplicate, format!("tag {name:?} already exists"));
+            }
+            unlocked.vault.tags.push(Tag {
+                id: id.clone(),
+                name: name.to_string(),
+                color: color.to_string(),
+            });
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::TagCreated { id },
+        }
+    }
+
+    /// Replace a tag's name/color (rename: global uniqueness re-checked
+    /// excluding the tag itself).
+    fn update_tag(&mut self, id: &str, name: &str, color: &str) -> Response {
+        if name.is_empty() {
+            return error(ErrorCode::InvalidRequest, "tag name must be non-empty");
+        }
+        {
+            let unlocked = match self.unlocked_mut() {
+                Ok(u) => u,
+                Err(response) => return response,
+            };
+            if unlocked
+                .vault
+                .tags
+                .iter()
+                .any(|t| t.name == name && t.id != id)
+            {
+                return error(ErrorCode::Duplicate, format!("tag {name:?} already exists"));
+            }
+            let Some(tag) = unlocked.vault.tags.iter_mut().find(|t| t.id == id) else {
+                return error(ErrorCode::NotFound, format!("no tag with id {id:?}"));
+            };
+            tag.name = name.to_string();
+            tag.color = color.to_string();
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// Delete a tag, STRIPPING its id from every bookmark's tag list.
+    ///
+    /// Documented wave-1 choice: vipper's `deleteTag` REJECTS deleting a
+    /// referenced tag (`assertNotReferenced`). viper instead removes the
+    /// references: tags are freely editable classification metadata, and
+    /// a dangling id would silently resolve to nothing in `list` anyway —
+    /// stripping makes the outcome explicit and matches the manage UI's
+    /// delete affordance.
+    fn delete_tag(&mut self, id: &str) -> Response {
+        {
+            let unlocked = match self.unlocked_mut() {
+                Ok(u) => u,
+                Err(response) => return response,
+            };
+            let before = unlocked.vault.tags.len();
+            unlocked.vault.tags.retain(|t| t.id != id);
+            if unlocked.vault.tags.len() == before {
+                return error(ErrorCode::NotFound, format!("no tag with id {id:?}"));
+            }
+            for bookmark in &mut unlocked.vault.bookmarks {
+                bookmark.tags.retain(|t| t != id);
+            }
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// Create a global linked info (management table); names are globally
+    /// unique. `value` stays plaintext (DESIGN.md §5).
+    fn create_linked_info(&mut self, name: &str, value: &str) -> Response {
+        if name.is_empty() {
+            return error(ErrorCode::InvalidRequest, "linkedInfo name must be non-empty");
+        }
+        let id = viper_vault::model::new_uuid();
+        {
+            let unlocked = match self.unlocked_mut() {
+                Ok(u) => u,
+                Err(response) => return response,
+            };
+            if unlocked.vault.linked_infos.iter().any(|l| l.name == name) {
+                return error(
+                    ErrorCode::Duplicate,
+                    format!("linkedInfo {name:?} already exists"),
+                );
+            }
+            unlocked.vault.linked_infos.push(LinkedInfo {
+                id: id.clone(),
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::LinkedInfoCreated { id },
+        }
+    }
+
+    /// Replace a linked info's name/value (rename: global uniqueness
+    /// re-checked excluding the entry itself).
+    fn update_linked_info(&mut self, id: &str, name: &str, value: &str) -> Response {
+        if name.is_empty() {
+            return error(ErrorCode::InvalidRequest, "linkedInfo name must be non-empty");
+        }
+        {
+            let unlocked = match self.unlocked_mut() {
+                Ok(u) => u,
+                Err(response) => return response,
+            };
+            if unlocked
+                .vault
+                .linked_infos
+                .iter()
+                .any(|l| l.name == name && l.id != id)
+            {
+                return error(
+                    ErrorCode::Duplicate,
+                    format!("linkedInfo {name:?} already exists"),
+                );
+            }
+            let Some(info) = unlocked.vault.linked_infos.iter_mut().find(|l| l.id == id) else {
+                return error(ErrorCode::NotFound, format!("no linkedInfo with id {id:?}"));
+            };
+            info.name = name.to_string();
+            info.value = value.to_string();
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// Delete a linked info, stripping its id from every bookmark (same
+    /// choice as [`Self::delete_tag`]).
+    fn delete_linked_info(&mut self, id: &str) -> Response {
+        {
+            let unlocked = match self.unlocked_mut() {
+                Ok(u) => u,
+                Err(response) => return response,
+            };
+            let before = unlocked.vault.linked_infos.len();
+            unlocked.vault.linked_infos.retain(|l| l.id != id);
+            if unlocked.vault.linked_infos.len() == before {
+                return error(ErrorCode::NotFound, format!("no linkedInfo with id {id:?}"));
+            }
+            for bookmark in &mut unlocked.vault.bookmarks {
+                bookmark.linked_infos.retain(|l| l != id);
+            }
+        }
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// Add a login account to a bookmark; the password is encrypted into
+    /// an `$enc` envelope here (the core is the only place plaintext
+    /// secrets become ciphertext). The username is the per-bookmark
+    /// handle: a clash is `duplicate` (unlike the automatic save-login
+    /// path, which updates in place — the manage UI wants to know).
+    fn create_account(&mut self, bookmark_id: &str, username: &str, password: &str) -> Response {
+        if username.is_empty() || password.is_empty() {
+            return error(
+                ErrorCode::InvalidRequest,
+                "username and password must be non-empty",
+            );
+        }
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let envelope = match encrypt_field(&unlocked.key, password.as_bytes()) {
+            Ok(e) => e,
+            Err(e) => return error(ErrorCode::Internal, e.to_string()),
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        if bookmark.accounts.iter().any(|a| a.username == username) {
+            return error(
+                ErrorCode::Duplicate,
+                format!("account {username:?} already exists in bookmark {bookmark_id:?}"),
+            );
+        }
+        bookmark.accounts.push(Account {
+            username: username.to_string(),
+            password: envelope,
+        });
+        bookmark.updated_at = now_ms();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// Replace an account's password (addressed by username): re-encrypted
+    /// with a fresh nonce, even when the plaintext is unchanged
+    /// (ciphertext-stability carve-out: account writes are deliberate
+    /// rotations, DESIGN.md §5).
+    fn update_account(&mut self, bookmark_id: &str, username: &str, password: &str) -> Response {
+        if username.is_empty() || password.is_empty() {
+            return error(
+                ErrorCode::InvalidRequest,
+                "username and password must be non-empty",
+            );
+        }
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let envelope = match encrypt_field(&unlocked.key, password.as_bytes()) {
+            Ok(e) => e,
+            Err(e) => return error(ErrorCode::Internal, e.to_string()),
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        let Some(account) = bookmark
+            .accounts
+            .iter_mut()
+            .find(|a| a.username == username)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no account {username:?} in bookmark {bookmark_id:?}"),
+            );
+        };
+        account.password = envelope;
+        bookmark.updated_at = now_ms();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
+    /// Remove an account, addressed by username (physical deletion, no
+    /// tombstones, ADR-0002).
+    fn delete_account(&mut self, bookmark_id: &str, username: &str) -> Response {
+        let unlocked = match self.unlocked_mut() {
+            Ok(u) => u,
+            Err(response) => return response,
+        };
+        let Some(bookmark) = unlocked
+            .vault
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return error(
+                ErrorCode::NotFound,
+                format!("no bookmark with id {bookmark_id:?}"),
+            );
+        };
+        let before = bookmark.accounts.len();
+        bookmark.accounts.retain(|a| a.username != username);
+        if bookmark.accounts.len() == before {
+            return error(
+                ErrorCode::NotFound,
+                format!("no account {username:?} in bookmark {bookmark_id:?}"),
+            );
+        }
+        bookmark.updated_at = now_ms();
+        match self.write_through() {
+            Some(response) => response,
+            None => Response::Ok,
+        }
+    }
+
     fn create(&mut self, master_password: &str) -> Response {
         match &self.runtime {
             Runtime::NoVault => {}
@@ -1429,7 +1936,12 @@ impl Core {
             }
         };
         let reference = entry.to_string();
-        let serve = |content: String| {
+        let bookmark_id = entry.bookmark_id.clone();
+        // A served fetch is a 使用 (GLOSSARY): refresh lastUsedAt — it
+        // feeds 自动归档. Bookkeeping failures are swallowed (see
+        // touch_internal); denials and queued fetches never touch.
+        let serve = |this: &mut Self, content: String| {
+            this.touch_internal(&bookmark_id);
             GetAttempt::Done(Response::Secret {
                 reference: reference.clone(),
                 content,
@@ -1441,7 +1953,7 @@ impl Core {
             let content = match fetch {
                 Fetch::Note(content) | Fetch::Exposed { content, .. } => content,
             };
-            return serve(content);
+            return serve(self, content);
         }
         let (content, exposure) = match fetch {
             Fetch::Exposed { content, exposure } => (content, exposure),
@@ -1462,7 +1974,7 @@ impl Core {
         if let Some(&expires_at) = self.tokens.get(&token_key) {
             if expires_at > now_ms() {
                 self.audit(client, &reference, "ok-token");
-                return serve(content);
+                return serve(self, content);
             }
             self.tokens.remove(&token_key);
         }
@@ -1480,7 +1992,7 @@ impl Core {
             ExposureMode::Allow if exposure.clients.iter().any(|c| c == client) => {
                 self.issue_token(client, &reference);
                 self.audit(client, &reference, "ok");
-                serve(content)
+                serve(self, content)
             }
             ExposureMode::Allow => {
                 self.audit(client, &reference, "denied");
@@ -1521,7 +2033,7 @@ impl Core {
                                 // The token was already issued at resolve
                                 // time; serve under it.
                                 self.audit(client, &reference, "ok");
-                                serve(content)
+                                serve(self, content)
                             } else {
                                 self.audit(client, &reference, "denied");
                                 GetAttempt::Done(error(
@@ -4374,5 +4886,807 @@ mod tests {
             }
         ));
         assert_eq!(audit_results(&core).last().unwrap(), "wait-timeout");
+    }
+
+    // ── lastUsedAt 使用 时间 (touch op + auto-touch, wave-1) ─────────────
+
+    /// The explicit `touch` op (the extension fires it when a bookmark is
+    /// opened in the browser / added to a tab group) refreshes
+    /// `last_used_at` — and nothing else (`updated_at` stays reserved for
+    /// content edits, unlike vipper's saveBookmark which bumps both).
+    #[test]
+    fn touch_refreshes_last_used_at_only() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::BookmarkCreated { bookmark_id } = create_bookmark(&mut core, &fp, "site")
+        else {
+            panic!("create failed")
+        };
+        let before = list_bookmarks(&mut core, &fp);
+        let used_before = before[0].last_used_at;
+        let updated_before = before[0].updated_at;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(
+            core.handle(
+                &Request::Touch {
+                    bookmark_id: bookmark_id.clone()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        let after = list_bookmarks(&mut core, &fp);
+        assert!(
+            after[0].last_used_at > used_before,
+            "touch must advance last_used_at"
+        );
+        assert_eq!(
+            after[0].updated_at, updated_before,
+            "touch is a usage signal, not a content edit"
+        );
+
+        // Unknown bookmark: not-found.
+        assert!(matches!(
+            core.handle(
+                &Request::Touch {
+                    bookmark_id: "00000000-0000-4000-8000-000000000000".into()
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        // A write: rejected while locked.
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert!(matches!(
+            core.handle(&Request::Touch { bookmark_id }, &fp),
+            Response::Error {
+                code: ErrorCode::Locked,
+                ..
+            }
+        ));
+    }
+
+    /// `get` (both the full-capability path and the get-exposed cli path)
+    /// auto-touches the fetched bookmark's `last_used_at` on a successful
+    /// serve; refused/queued fetches do not.
+    #[test]
+    fn successful_get_auto_touches_last_used_at() {
+        let (mut core, _dir, fp, cli, reference) = core_with_cli_and_secret();
+        let used_before = list_bookmarks(&mut core, &fp)[0].last_used_at;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // The get-exposed cli path (✅ whitelisted by core_with_cli_and_secret? no —
+        // it starts ⛔): a REFUSED fetch must not touch.
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Error {
+                code: ErrorCode::Denied,
+                ..
+            }
+        ));
+        assert_eq!(
+            list_bookmarks(&mut core, &fp)[0].last_used_at,
+            used_before,
+            "a denied fetch is not a use"
+        );
+
+        // The full path serves and touches.
+        assert!(matches!(
+            get(&mut core, &fp, &reference),
+            Response::Secret { .. }
+        ));
+        let used_after_full = list_bookmarks(&mut core, &fp)[0].last_used_at;
+        assert!(used_after_full > used_before, "a served get is a use");
+
+        // The get-exposed path serves and touches too.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        set_exposure(
+            &mut core,
+            &fp,
+            &reference,
+            Exposure {
+                mode: viper_vault::model::ExposureMode::Allow,
+                clients: vec![cli.clone()],
+            },
+        );
+        assert!(matches!(
+            get(&mut core, &cli, &reference),
+            Response::Secret { .. }
+        ));
+        assert!(
+            list_bookmarks(&mut core, &fp)[0].last_used_at > used_after_full,
+            "a served cli get is a use"
+        );
+    }
+
+    /// `get-accounts` (autofill) auto-touches the bookmark's
+    /// `last_used_at` on success.
+    #[test]
+    fn get_accounts_auto_touches_last_used_at() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::LoginSaved { bookmark_id, .. } = save_login(
+            &mut core,
+            &fp,
+            None,
+            Some("mail.example.com"),
+            "alice",
+            "p@ss",
+        ) else {
+            panic!("save-login failed")
+        };
+        let used_before = list_bookmarks(&mut core, &fp)[0].last_used_at;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            get_accounts(&mut core, &fp, &bookmark_id),
+            Response::Accounts { .. }
+        ));
+        assert!(
+            list_bookmarks(&mut core, &fp)[0].last_used_at > used_before,
+            "autofill is a use"
+        );
+    }
+
+    // ── Settings + 自动归档 (wave-1) ─────────────────────────────────────
+
+    /// get-settings / set-settings roundtrip: the threshold lives in
+    /// vault.json `settings.autoArchiveDays` (it syncs with the vault),
+    /// defaults to 0 (off), is readable while locked (plaintext metadata),
+    /// and writable only while unlocked.
+    #[test]
+    fn settings_roundtrip_and_lock_semantics() {
+        let (mut core, dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        // Default: off.
+        assert_eq!(
+            core.handle(&Request::GetSettings, &fp),
+            Response::Settings {
+                auto_archive_days: 0
+            }
+        );
+        assert_eq!(
+            core.handle(
+                &Request::SetSettings {
+                    auto_archive_days: 30
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert_eq!(
+            core.handle(&Request::GetSettings, &fp),
+            Response::Settings {
+                auto_archive_days: 30
+            }
+        );
+        // Write-through: the setting is in the vault file (it syncs).
+        let text = std::fs::read_to_string(dir.path().join("vault.json")).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["settings"]["autoArchiveDays"], 30);
+
+        // Readable while locked (plaintext metadata)…
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert_eq!(
+            core.handle(&Request::GetSettings, &fp),
+            Response::Settings {
+                auto_archive_days: 30
+            }
+        );
+        // …but a write is rejected.
+        assert!(matches!(
+            core.handle(
+                &Request::SetSettings {
+                    auto_archive_days: 7
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Locked,
+                ..
+            }
+        ));
+    }
+
+    /// Boot a core over a vault file with the given settings + bookmarks
+    /// (last_used_at offsets in milliseconds from now) and run one
+    /// auto-archive pass.
+    fn boot_and_auto_archive(days: u64, bookmarks: &[(&str, i64, BookmarkStatus)]) -> (Core, tempfile::TempDir, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, _key) = Vault::create(b"pw", KdfParams::for_testing()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for (title, offset_ms, status) in bookmarks {
+            let mut b = Bookmark::new(viper_vault::model::new_uuid(), title.to_string(), now);
+            b.last_used_at = (now as i64 + offset_ms) as u64;
+            b.status = *status;
+            vault.add_bookmark(b).unwrap();
+        }
+        if days > 0 {
+            vault
+                .settings
+                .insert("autoArchiveDays".into(), days.into());
+        }
+        let store = VaultStore::open(dir.path()).unwrap();
+        store.store(&vault).unwrap();
+        let mut core = Core::boot(store, KdfParams::for_testing());
+        let archived = core.run_auto_archive();
+        (core, dir, archived)
+    }
+
+    fn statuses(core: &mut Core, fp: &str) -> Vec<(String, BookmarkStatus)> {
+        list_bookmarks(core, fp)
+            .into_iter()
+            .map(|b| (b.title, b.status))
+            .collect()
+    }
+
+    /// 自动归档 threshold semantics (vipper `autoArchive()` port): active
+    /// bookmarks with `lastUsedAt < now - days` are archived, fresh and
+    /// already-archived ones are untouched, the run is write-through and
+    /// audit-logged with the count.
+    #[test]
+    fn auto_archive_archives_stale_keeps_fresh() {
+        let day = 86_400_000i64;
+        let (mut core, dir, archived) = boot_and_auto_archive(
+            1,
+            &[
+                ("stale", -2 * day, BookmarkStatus::Active),
+                ("fresh", -60_000, BookmarkStatus::Active),
+                ("old-archive", -30 * day, BookmarkStatus::Archived),
+            ],
+        );
+        assert_eq!(archived, 1);
+
+        // Visible through the metadata seam…
+        let shim = viper_vault::channel::Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let fp = shim.fingerprint();
+        core.register_client(&fp, "shim");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: fp.clone(),
+            },
+            &fp,
+        );
+        let mut got = statuses(&mut core, &fp);
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got,
+            vec![
+                ("fresh".to_string(), BookmarkStatus::Active),
+                ("old-archive".to_string(), BookmarkStatus::Archived),
+                ("stale".to_string(), BookmarkStatus::Archived),
+            ]
+        );
+        // …write-through to the vault file…
+        let text = std::fs::read_to_string(dir.path().join("vault.json")).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let stale = doc["bookmarks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["title"] == "stale")
+            .unwrap();
+        assert_eq!(stale["status"], "archived");
+        // …and audit-logged with the count.
+        let entries: Vec<_> = core
+            .audit
+            .entries()
+            .iter()
+            .filter(|e| e.reference == "$auto-archive")
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].result, "archived:1");
+        assert_eq!(entries[0].client, "$core");
+    }
+
+    /// autoArchiveDays = 0 MUST short-circuit (vipper semantics: with the
+    /// cutoff at `now`, running the pass would archive everything).
+    #[test]
+    fn auto_archive_zero_days_is_off() {
+        let day = 86_400_000i64;
+        let (mut core, dir, archived) = boot_and_auto_archive(
+            0,
+            &[("ancient", -3650 * day, BookmarkStatus::Active)],
+        );
+        assert_eq!(archived, 0);
+        // Nothing archived…
+        let shim = viper_vault::channel::Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let fp = shim.fingerprint();
+        core.register_client(&fp, "shim");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: fp.clone(),
+            },
+            &fp,
+        );
+        assert_eq!(
+            statuses(&mut core, &fp),
+            vec![("ancient".to_string(), BookmarkStatus::Active)]
+        );
+        // …and the short-circuit writes no audit entry.
+        assert!(
+            core.audit
+                .entries()
+                .iter()
+                .all(|e| e.reference != "$auto-archive"),
+            "an off scheduler must not even log a run"
+        );
+    }
+
+    // ── read-audit (wave-1) ──────────────────────────────────────────────
+
+    /// `read-audit` serves the rolling log's last N entries newest-first
+    /// (spec story 26), in any vault state; a get-exposed client is
+    /// forbidden (capability matrix).
+    #[test]
+    fn read_audit_returns_last_n_newest_first() {
+        let (mut core, _dir, fp, cli, reference) = core_with_cli_and_secret();
+        // Three audited outcomes in order: ok, not-found, denied.
+        get(&mut core, &fp, &reference);
+        get(&mut core, &fp, "00000000-0000-4000-8000-000000000000/nope");
+        get(&mut core, &cli, &reference); // ⛔ default → denied
+
+        let Response::Audit { entries } = core.handle(&Request::ReadAudit { limit: 2 }, &fp)
+        else {
+            panic!("read-audit failed")
+        };
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].result, "denied", "newest first");
+        assert_eq!(entries[0].client, cli);
+        assert_eq!(entries[0].reference, reference);
+        assert_eq!(entries[1].result, "not-found");
+        assert!(entries[0].time >= entries[1].time);
+
+        // A generous limit returns everything retained.
+        let Response::Audit { entries } = core.handle(&Request::ReadAudit { limit: 100 }, &fp)
+        else {
+            panic!("read-audit failed")
+        };
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].result, "ok");
+
+        // The audit log is a per-device record: readable while locked.
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        let Response::Audit { entries } = core.handle(&Request::ReadAudit { limit: 100 }, &fp)
+        else {
+            panic!("read-audit failed")
+        };
+        assert_eq!(entries.len(), 3);
+
+        // get-exposed: forbidden (no enumeration of any kind).
+        assert!(matches!(
+            core.handle(&Request::ReadAudit { limit: 10 }, &cli),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+    }
+
+    // ── Tag / linkedInfo CRUD (wave-1) ───────────────────────────────────
+
+    /// Tag CRUD: global name uniqueness on create and rename (excluding
+    /// self), and deleting a tag STRIPS its references from bookmarks —
+    /// the documented wave-1 choice (vipper rejects deleting a referenced
+    /// tag; viper strips references, matching how the manage UI treats
+    /// tags as freely editable metadata).
+    #[test]
+    fn tag_crud_with_reference_stripping() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+
+        let Response::TagCreated { id: tag_id } = core.handle(
+            &Request::CreateTag {
+                name: "work".into(),
+                color: "blue".into(),
+            },
+            &fp,
+        ) else {
+            panic!("create-tag failed")
+        };
+        // Global name uniqueness.
+        assert!(matches!(
+            core.handle(
+                &Request::CreateTag {
+                    name: "work".into(),
+                    color: "red".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+        // Empty name rejected.
+        assert!(matches!(
+            core.handle(
+                &Request::CreateTag {
+                    name: String::new(),
+                    color: "red".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+
+        // Reference it from a bookmark.
+        let Response::BookmarkCreated { bookmark_id } = create_bookmark(&mut core, &fp, "mail")
+        else {
+            panic!("create failed")
+        };
+        assert_eq!(
+            core.handle(
+                &Request::UpdateBookmark {
+                    bookmark_id: bookmark_id.clone(),
+                    title: "mail".into(),
+                    remarks: String::new(),
+                    tags: vec![TagInput {
+                        id: Some(tag_id.clone()),
+                        name: "work".into(),
+                        color: "blue".into(),
+                    }],
+                    linked_infos: vec![],
+                    urls: vec![],
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert_eq!(list_bookmarks(&mut core, &fp)[0].tags.len(), 1);
+
+        // Delete strips the reference and removes the global entry.
+        assert_eq!(
+            core.handle(&Request::DeleteTag { id: tag_id.clone() }, &fp),
+            Response::Ok
+        );
+        assert!(
+            list_bookmarks(&mut core, &fp)[0].tags.is_empty(),
+            "deleting a tag removes bookmark references"
+        );
+
+        // Rename keeps uniqueness excluding itself; unknown id not-found.
+        let Response::TagCreated { id: t2 } = core.handle(
+            &Request::CreateTag {
+                name: "home".into(),
+                color: "green".into(),
+            },
+            &fp,
+        ) else {
+            panic!("create-tag failed")
+        };
+        let Response::TagCreated { id: t3 } = core.handle(
+            &Request::CreateTag {
+                name: "finance".into(),
+                color: "red".into(),
+            },
+            &fp,
+        ) else {
+            panic!("create-tag failed")
+        };
+        assert!(matches!(
+            core.handle(
+                &Request::UpdateTag {
+                    id: t2.clone(),
+                    name: "finance".into(),
+                    color: "green".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+        assert_eq!(
+            core.handle(
+                &Request::UpdateTag {
+                    id: t2,
+                    name: "home-2026".into(),
+                    color: "teal".into(),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert!(matches!(
+            core.handle(
+                &Request::UpdateTag {
+                    id: "00000000-0000-4000-8000-000000000000".into(),
+                    name: "x".into(),
+                    color: "red".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            core.handle(&Request::DeleteTag { id: t3 }, &fp),
+            Response::Ok
+        ));
+
+        // Writes are rejected while locked.
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert!(matches!(
+            core.handle(
+                &Request::CreateTag {
+                    name: "n".into(),
+                    color: "c".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Locked,
+                ..
+            }
+        ));
+    }
+
+    /// linkedInfo CRUD mirrors tag CRUD (global name uniqueness; delete
+    /// strips bookmark references).
+    #[test]
+    fn linked_info_crud_with_reference_stripping() {
+        let (mut core, _dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+
+        let Response::LinkedInfoCreated { id: li_id } = core.handle(
+            &Request::CreateLinkedInfo {
+                name: "backup".into(),
+                value: "backup@example.com".into(),
+            },
+            &fp,
+        ) else {
+            panic!("create-linked-info failed")
+        };
+        assert!(matches!(
+            core.handle(
+                &Request::CreateLinkedInfo {
+                    name: "backup".into(),
+                    value: "other".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+
+        let Response::BookmarkCreated { bookmark_id } = create_bookmark(&mut core, &fp, "mail")
+        else {
+            panic!("create failed")
+        };
+        assert_eq!(
+            core.handle(
+                &Request::UpdateBookmark {
+                    bookmark_id: bookmark_id.clone(),
+                    title: "mail".into(),
+                    remarks: String::new(),
+                    tags: vec![],
+                    linked_infos: vec![LinkedInfoInput {
+                        id: Some(li_id.clone()),
+                        name: "backup".into(),
+                        value: "backup@example.com".into(),
+                    }],
+                    urls: vec![],
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert_eq!(list_bookmarks(&mut core, &fp)[0].linked_infos.len(), 1);
+
+        // Update (rename + revalue), then delete strips the reference.
+        assert_eq!(
+            core.handle(
+                &Request::UpdateLinkedInfo {
+                    id: li_id.clone(),
+                    name: "backup-mail".into(),
+                    value: "backup@example.org".into(),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        let b = &list_bookmarks(&mut core, &fp)[0];
+        assert_eq!(b.linked_infos[0].name, "backup-mail");
+        assert_eq!(b.linked_infos[0].value, "backup@example.org");
+        assert_eq!(
+            core.handle(&Request::DeleteLinkedInfo { id: li_id }, &fp),
+            Response::Ok
+        );
+        assert!(
+            list_bookmarks(&mut core, &fp)[0].linked_infos.is_empty(),
+            "deleting a linkedInfo removes bookmark references"
+        );
+        assert!(matches!(
+            core.handle(
+                &Request::DeleteLinkedInfo {
+                    id: "00000000-0000-4000-8000-000000000000".into()
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+    }
+
+    // ── Account CRUD (wave-1) ────────────────────────────────────────────
+
+    /// Account CRUD on a bookmark: create rejects a duplicate username
+    /// (the per-bookmark handle), update re-encrypts the password (a
+    /// fresh envelope even for the same plaintext), delete removes by
+    /// username. Writes are NOT audited (secret READS only — consistent
+    /// with save-login).
+    #[test]
+    fn account_crud_reencrypts_and_stays_unaudited() {
+        let (mut core, dir, fp) = core_with_full_client();
+        core.handle(&Request::Create {
+            master_password: "pw".into(),
+        }, &fp);
+        let Response::BookmarkCreated { bookmark_id } = create_bookmark(&mut core, &fp, "mail")
+        else {
+            panic!("create failed")
+        };
+
+        assert_eq!(
+            core.handle(
+                &Request::CreateAccount {
+                    bookmark_id: bookmark_id.clone(),
+                    username: "alice".into(),
+                    password: "p@ss-1".into(),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        // Username is the per-bookmark handle: duplicate rejected.
+        assert!(matches!(
+            core.handle(
+                &Request::CreateAccount {
+                    bookmark_id: bookmark_id.clone(),
+                    username: "alice".into(),
+                    password: "other".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::Duplicate,
+                ..
+            }
+        ));
+        // Empty fields rejected.
+        assert!(matches!(
+            core.handle(
+                &Request::CreateAccount {
+                    bookmark_id: bookmark_id.clone(),
+                    username: String::new(),
+                    password: "x".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+
+        // Update by username: fresh envelope even for the same plaintext
+        // (random nonce per encryption, DESIGN.md §5), served decrypted.
+        let envelope_before = std::fs::read_to_string(dir.path().join("vault.json")).unwrap();
+        assert_eq!(
+            core.handle(
+                &Request::UpdateAccount {
+                    bookmark_id: bookmark_id.clone(),
+                    username: "alice".into(),
+                    password: "p@ss-1".into(),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        let envelope_after = std::fs::read_to_string(dir.path().join("vault.json")).unwrap();
+        assert_ne!(
+            envelope_before, envelope_after,
+            "re-encrypted with a fresh nonce"
+        );
+        assert!(!envelope_after.contains("p@ss-1"), "never plaintext");
+        let Response::Accounts { accounts, .. } =
+            get_accounts(&mut core, &fp, &bookmark_id)
+        else {
+            panic!("get-accounts failed")
+        };
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].password, "p@ss-1");
+
+        // Unknown username / bookmark: not-found.
+        assert!(matches!(
+            core.handle(
+                &Request::UpdateAccount {
+                    bookmark_id: bookmark_id.clone(),
+                    username: "bob".into(),
+                    password: "x".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            core.handle(
+                &Request::CreateAccount {
+                    bookmark_id: "00000000-0000-4000-8000-000000000000".into(),
+                    username: "bob".into(),
+                    password: "x".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+
+        // Delete by username.
+        assert_eq!(
+            core.handle(
+                &Request::DeleteAccount {
+                    bookmark_id: bookmark_id.clone(),
+                    username: "alice".into(),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert!(matches!(
+            core.handle(
+                &Request::DeleteAccount {
+                    bookmark_id: bookmark_id.clone(),
+                    username: "alice".into(),
+                },
+                &fp
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+
+        // Account writes are NOT audited (only reads are): the only audit
+        // entry so far is the get-accounts READ above.
+        let read_results: Vec<_> = core
+            .audit
+            .entries()
+            .iter()
+            .map(|e| e.result.clone())
+            .collect();
+        assert_eq!(read_results, ["ok"], "writes stay unaudited");
     }
 }
