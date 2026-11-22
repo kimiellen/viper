@@ -12,7 +12,8 @@ export default defineConfig({
       'viper password & secrets manager — management UI over viper-core (manual unlock/lock)',
     // tabs/tabGroups/storage: ticket 09 tab group snapshots (spec story
     // 18) — extension-local chrome.storage.local only, works while locked.
-    permissions: ['nativeMessaging', 'idle', 'tabs', 'tabGroups', 'storage'],
+    // favicon: results 表首列的站点图标（/_favicon/ API，MV3 需声明）。
+    permissions: ['nativeMessaging', 'idle', 'tabs', 'tabGroups', 'storage', 'favicon'],
     key: DEV_EXTENSION_KEY,
   },
 });
