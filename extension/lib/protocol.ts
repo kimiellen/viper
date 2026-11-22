@@ -90,7 +90,25 @@ export type Request =
   | { op: 'git-pull' }
   | { op: 'git-push' }
   /** Git state for the settings UI grey logic (story 33). */
-  | { op: 'git-status' };
+  | { op: 'git-status' }
+  // ── Autofill & save interception (spec stories 13, 17; ticket 08) ────
+  /** Fetch a bookmark's decrypted login accounts for autofill. A secret
+   *  read: unlocked vault only, every fetch audited per account in core. */
+  | { op: 'get-accounts'; bookmark_id: string }
+  /** The automatic save-interception path: attach to `bookmark_id` (a
+   *  repeated username updates its password in place) or — without it —
+   *  create a new bookmark titled `title`, deduping clashes with numeric
+   *  suffixes (story 13: capture never blocks on naming). Writes only
+   *  while unlocked. */
+  | {
+      op: 'save-login';
+      bookmark_id?: string;
+      title?: string;
+      url: string;
+      match: MatchRule;
+      username: string;
+      password: string;
+    };
 
 /** Bookmark lifecycle state (mirrors model::BookmarkStatus). */
 export type BookmarkStatus = 'active' | 'archived';
@@ -207,7 +225,19 @@ export type Response =
   | { result: 'git-status'; initialized: boolean; remote: string | null }
   /** A git operation ran; raw exit code + stdout/stderr, verbatim (ADR-0002). */
   | { result: 'git-output'; command: string; exit_code: number; stdout: string; stderr: string }
+  /** `get-accounts` succeeded: decrypted login credentials (ticket 08). */
+  | { result: 'accounts'; bookmark_id: string; accounts: AccountCredentials[] }
+  /** `save-login` succeeded: the target bookmark + effective (possibly
+   *  deduped) title; `updated` = an existing account's password changed. */
+  | { result: 'login-saved'; bookmark_id: string; title: string; username: string; updated: boolean }
   | { result: 'error'; code: ErrorCode; message: string };
+
+/** A decrypted login credential as served by `accounts` (plaintext over
+ *  the encrypted channel only). */
+export interface AccountCredentials {
+  username: string;
+  password: string;
+}
 
 /** Handshake frames (plaintext, before the session key exists). */
 export type HandshakeFrame =

@@ -1,6 +1,7 @@
 import type {
   BookmarkStatus,
   ListBookmark,
+  MatchRule,
   RecordInput,
   Request,
   Response,
@@ -165,6 +166,34 @@ export class ViperClient {
   /** Git state driving the settings UI grey logic (spec story 33). */
   gitStatus(): Promise<Response> {
     return this.channel.call({ op: 'git-status' });
+  }
+
+  // ── Autofill & save interception (spec stories 13, 17; ticket 08) ────
+
+  /** Decrypted login accounts for autofill (unlocked vault only). */
+  getAccounts(bookmarkId: string): Promise<Response> {
+    return this.channel.call({ op: 'get-accounts', bookmark_id: bookmarkId });
+  }
+
+  /** The automatic save-interception write path. `bookmarkId` absent =
+   *  create a new bookmark (title deduped by the core on clash). */
+  saveLogin(input: {
+    bookmarkId?: string;
+    title?: string;
+    url: string;
+    match: MatchRule;
+    username: string;
+    password: string;
+  }): Promise<Response> {
+    return this.channel.call({
+      op: 'save-login',
+      ...(input.bookmarkId !== undefined ? { bookmark_id: input.bookmarkId } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      url: input.url,
+      match: input.match,
+      username: input.username,
+      password: input.password,
+    });
   }
 }
 
