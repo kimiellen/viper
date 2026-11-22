@@ -99,6 +99,12 @@ export class MockCore {
   /** Manual git sync state (ADR-0002): mirrors what `.git` + remote config mean. */
   private gitInitialized = false;
   private gitRemote: string | null = null;
+  /** Working-tree + sync state behind `git-sync-status` (test hook:
+   *  `setGitState`). Maintained by the mock ops: commit clears dirty and
+   *  adds one ahead commit; push resets ahead; pull resets behind. */
+  private gitDirty = false;
+  private gitAhead = 0;
+  private gitBehind = 0;
   /** 🔔 prompts raised by simulated get-exposed fetches (ticket 07);
    *  wiped on lock, as in the real core. */
   private prompts: MockPrompt[] = [];
@@ -152,6 +158,23 @@ export class MockCore {
   /** Test hook: advance the mock clock (token TTL expiry, spec story 23). */
   advanceTime(ms: number): void {
     this.now += ms;
+  }
+
+  /** Test hook: set the git state the mock reports (repo, remote, dirty
+   *  tree, ahead/behind counts) as `git init`/commits/fetches by hand
+   *  would leave it. */
+  setGitState(state: {
+    initialized?: boolean;
+    remote?: string | null;
+    dirty?: boolean;
+    ahead?: number;
+    behind?: number;
+  }): void {
+    if (state.initialized !== undefined) this.gitInitialized = state.initialized;
+    if (state.remote !== undefined) this.gitRemote = state.remote;
+    if (state.dirty !== undefined) this.gitDirty = state.dirty;
+    if (state.ahead !== undefined) this.gitAhead = state.ahead;
+    if (state.behind !== undefined) this.gitBehind = state.behind;
   }
 
   /**
@@ -668,6 +691,29 @@ export class MockCore {
       }
       case 'git-status':
         return { result: 'git-status', initialized: this.gitInitialized, remote: this.gitRemote };
+      case 'git-sync-status':
+        // Local-only state (porcelain + rev-list in the real core).
+        return {
+          result: 'git-sync-status',
+          initialized: this.gitInitialized,
+          remote_configured: this.gitRemote !== null,
+          dirty: this.gitDirty,
+          ahead: this.gitAhead,
+          behind: this.gitBehind,
+        };
+      case 'git-fetch':
+        // Read-only network op (ADR-0002 修正): succeeds silently when a
+        // remote is configured, raw failure otherwise.
+        if (!this.gitRemote) {
+          return {
+            result: 'git-output',
+            command: 'git fetch',
+            exit_code: 128,
+            stdout: '',
+            stderr: 'fatal: no remote configured\n',
+          };
+        }
+        return { result: 'git-output', command: 'git fetch', exit_code: 0, stdout: '', stderr: '' };
       case 'git-init':
         this.gitInitialized = true;
         return {
@@ -712,6 +758,8 @@ export class MockCore {
             stderr: 'fatal: not a git repository\n',
           };
         }
+        this.gitDirty = false;
+        if (this.gitRemote) this.gitAhead += 1;
         return {
           result: 'git-output',
           command: `git add -A && git commit -m ${request.message}`,
@@ -720,10 +768,16 @@ export class MockCore {
           stderr: '',
         };
       }
-      case 'git-pull':
-        return this.mockSync('git pull');
-      case 'git-push':
-        return this.mockSync('git push');
+      case 'git-pull': {
+        const res = this.mockSync('git pull');
+        if (res.result === 'git-output' && res.exit_code === 0) this.gitBehind = 0;
+        return res;
+      }
+      case 'git-push': {
+        const res = this.mockSync('git push');
+        if (res.result === 'git-output' && res.exit_code === 0) this.gitAhead = 0;
+        return res;
+      }
       // ── Autofill & save interception (spec stories 13, 17; ticket 08) ──
       case 'get-accounts': {
         if (this.state === 'locked') {

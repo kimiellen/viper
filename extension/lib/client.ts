@@ -202,6 +202,16 @@ export class ViperClient {
     return this.channel.call({ op: 'git-status' });
   }
 
+  /** Full local git state for the wui three-button UI (no network). */
+  gitSyncStatus(): Promise<Response> {
+    return this.channel.call({ op: 'git-sync-status' });
+  }
+
+  /** Read-only `git fetch` (ADR-0002 修正): one silent call on wui open. */
+  gitFetch(): Promise<Response> {
+    return this.channel.call({ op: 'git-fetch' });
+  }
+
   // ── Autofill & save interception (spec stories 13, 17; ticket 08) ────
 
   /** Decrypted login accounts for autofill (unlocked vault only). */

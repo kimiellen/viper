@@ -116,6 +116,13 @@ export type Request =
   | { op: 'git-push' }
   /** Git state for the settings UI grey logic (story 33). */
   | { op: 'git-status' }
+  /** Full local git state for the wui three-button UI: initialized,
+   *  remote configured, dirty (porcelain), ahead/behind vs origin/main.
+   *  Computed locally — no network. */
+  | { op: 'git-sync-status' }
+  /** Read-only `git fetch` — the ONLY automatic network git op
+   *  (ADR-0002 修正): fired once silently on wui open. */
+  | { op: 'git-fetch' }
   // ── Autofill & save interception (spec stories 13, 17; ticket 08) ────
   /** Fetch a bookmark's decrypted login accounts for autofill. A secret
    *  read: unlocked vault only, every fetch audited per account in core. */
@@ -286,6 +293,15 @@ export type Response =
   | { result: 'record-created'; reference: string }
   /** Git state: repo initialized? remote configured (its URL)? */
   | { result: 'git-status'; initialized: boolean; remote: string | null }
+  /** Full local git state for the wui three-button color logic. */
+  | {
+      result: 'git-sync-status';
+      initialized: boolean;
+      remote_configured: boolean;
+      dirty: boolean;
+      ahead: number;
+      behind: number;
+    }
   /** A git operation ran; raw exit code + stdout/stderr, verbatim (ADR-0002). */
   | { result: 'git-output'; command: string; exit_code: number; stdout: string; stderr: string }
   /** `get-accounts` succeeded: decrypted login credentials (ticket 08). */
