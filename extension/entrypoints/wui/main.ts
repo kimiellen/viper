@@ -26,6 +26,16 @@ import type {
   LinkedInfo,
 } from '../../lib/protocol';
 import { PromptWatcher } from '../../lib/prompts';
+import {
+  createGroupsStore,
+  GROUP_COLORS,
+  GROUP_COLOR_VARS,
+  type GroupColor,
+  type GroupEntry,
+  type GroupIndexEntry,
+  type GroupsStorageLike,
+  type TabGroupDef,
+} from '../../lib/groups';
 import { filterBookmarks } from '../../lib/search';
 import {
   abbrevFingerprint,
@@ -49,8 +59,9 @@ import {
 /**
  * wui 单页（vipper wui 移植皮）：单 HTML 页面按 hash 切两个视图——
  * `#` 书签视图（toolbar + 三块：Settings 手风琴 / results 表 / contents
- * 展示↔编辑）与 `#groups` 标签组视图（Wave 2 占位壳：chips + 搜索框 +
- * #groups-mount 挂载点）；解锁是页内全屏覆盖层，不参与 hash 路由。
+ * 展示↔编辑）与 `#groups` 标签组视图（chips + 管理面板 + 书签搜索栏；
+ * 组是扩展本地状态，保险库锁定态可用）；解锁是页内全屏覆盖层，不参与
+ * hash 路由。
  *
  * 窗口形态：由 background 的 LauncherManager 以 type:'popup' 居中浮窗
  * 打开（Alt+. / Alt+, toggle），无 blur 自动关窗；Esc 逐层退出后关窗。
@@ -2121,34 +2132,409 @@ function applyView(view: WuiView): void {
   $('#page-bookmarks').style.display = view === 'bookmarks' ? 'flex' : 'none';
   $('#page-groups').style.display = view === 'groups' ? 'flex' : 'none';
   if (view === 'bookmarks') $('#search').focus();
+  // 延到模块求值后：gpStore 在下方初始化（router 构造时就会回调 applyView）
+  else queueMicrotask(() => void gpEnterView());
 }
 
 const router = new WuiRouter({ initialHash: location.hash, onView: applyView });
 window.addEventListener('hashchange', () => router.navigate(location.hash));
 
-// ---------- groups 视图壳（Wave 2：chips + 搜索框；数据与操作 Wave 3） ----------
+// ---------- 标签组（spec story 18；vipper wui groups 移植的紧凑版） ----------
+//
+// 数据全部在扩展本地（lib/groups.ts）：保险库锁定态照样可用，只有「加入
+// 书签后刷新 lastUsedAt」的 touch 需要 core（锁定态失败即忽略）。
 
-let gpChipIdx = 0;
+const gpStore = createGroupsStore({
+  local: browser.storage.local as unknown as GroupsStorageLike,
+  session: browser.storage.session as unknown as GroupsStorageLike,
+});
+
+let gpIndex: GroupIndexEntry[] = [];
+let gpSelectedId: string | null = null;
+let gpDef: TabGroupDef | null = null;
+let gpMatches: ListBookmark[] = [];
+let gpResultIdx = 0;
+let gpQuery = '';
+let gpNewFormOpen = false;
+let gpRenameOpen = false;
+let gpInitialized = false;
+
+/** groups 视图表单/菜单打开（Esc 分层用） */
+const gpFormOpen = (): boolean => gpNewFormOpen || gpRenameOpen;
+
+const gpText = (zh: string, en: string): string => (lang === 'zh' ? zh : en);
 
 function gpChips(): HTMLElement[] {
   return [...document.querySelectorAll<HTMLElement>('#gp-chips .gp-chip')];
 }
 
-function gpSelectChip(idx: number): void {
-  const chips = gpChips();
-  if (chips.length === 0) return;
-  gpChipIdx = Math.min(chips.length - 1, Math.max(0, idx));
-  chips.forEach((chip, i) => chip.classList.toggle('on', i === gpChipIdx));
+function gpRenderChips(): void {
+  const box = $('#gp-chips');
+  box.innerHTML = '';
+  for (const g of gpIndex) {
+    const chip = el('button', `gp-chip${g.id === gpSelectedId ? ' on' : ''}`);
+    chip.type = 'button';
+    chip.title = g.title;
+    const dot = el('span', 'gp-dot');
+    dot.style.background = `var(${GROUP_COLOR_VARS[g.color]})`;
+    chip.append(dot, document.createTextNode(`${g.title} · ${g.entryCount}`));
+    chip.addEventListener('click', () => void gpSelect(g.id));
+    box.append(chip);
+  }
+  const add = el('button', 'gp-chip gp-chip-new', '＋');
+  add.type = 'button';
+  add.title = gpText('新建组', 'New group');
+  add.addEventListener('click', () => {
+    gpNewFormOpen = true;
+    gpRenameOpen = false;
+    void gpRenderMain();
+  });
+  box.append(add);
+}
+
+async function gpRenderMain(): Promise<void> {
+  const mount = $('#groups-mount');
+  mount.innerHTML = '';
+  if (gpNewFormOpen) {
+    mount.append(gpNewGroupForm());
+    return;
+  }
+  if (!gpDef) {
+    mount.append(
+      el('div', 'empty', gpText('← 选择或新建一个标签组', '← Select or create a tab group')),
+    );
+    return;
+  }
+  const def = gpDef;
+  const head = el('div', 'gp-head');
+  if (gpRenameOpen) {
+    head.append(gpRenameForm(def));
+  } else {
+    head.append(el('h2', 'gp-title', def.title));
+    const rename = el('button', 'btn btn-ghost', gpText('改名', 'Rename'));
+    rename.type = 'button';
+    rename.addEventListener('click', () => {
+      gpRenameOpen = true;
+      void gpRenderMain();
+    });
+    const del = el('button', 'btn btn-ghost danger', gpText('删除组', 'Delete group'));
+    del.type = 'button';
+    del.addEventListener('click', () => void gpDeleteGroup(def));
+    head.append(rename, del);
+  }
+
+  // 9 色（chrome.tabGroups.Color）
+  const colors = el('div', 'gp-colors');
+  for (const c of GROUP_COLORS) {
+    const b = el('button', `gp-color${c === def.color ? ' on' : ''}`);
+    b.type = 'button';
+    b.title = c;
+    b.style.background = `var(${GROUP_COLOR_VARS[c]})`;
+    b.addEventListener('click', () => void gpSetColor(c));
+    colors.append(b);
+  }
+
+  const list = el('div', 'gp-entries');
+  if (def.entries.length === 0) {
+    list.append(el('div', 'empty', gpText('组内还没有页面', 'No pages in this group yet')));
+  } else {
+    for (const entry of def.entries) list.append(gpEntryRow(entry));
+  }
+  mount.append(head, colors, list);
+}
+
+function gpNewGroupForm(): HTMLElement {
+  const form = el('div', 'gp-form');
+  const title = el('input', 'input') as HTMLInputElement;
+  title.placeholder = gpText('组名', 'Group name');
+  let color: GroupColor = 'blue';
+  const swatches = el('div', 'gp-swatches');
+  for (const c of GROUP_COLORS) {
+    const b = el('button', `gp-color${c === color ? ' on' : ''}`);
+    b.type = 'button';
+    b.title = c;
+    b.style.background = `var(${GROUP_COLOR_VARS[c]})`;
+    b.addEventListener('click', () => {
+      color = c;
+      swatches
+        .querySelectorAll('.gp-color')
+        .forEach((x, i) => x.classList.toggle('on', GROUP_COLORS[i] === c));
+    });
+    swatches.append(b);
+  }
+  const create = el('button', 'btn btn-primary', gpText('创建', 'Create'));
+  create.type = 'button';
+  const cancel = el('button', 'btn btn-ghost', gpText('取消', 'Cancel'));
+  cancel.type = 'button';
+  const submit = async (): Promise<void> => {
+    try {
+      const def = await gpStore.addGroup({ title: title.value, color });
+      gpNewFormOpen = false;
+      await gpRefreshAll();
+      await gpSelect(def.id);
+    } catch {
+      title.style.borderColor = 'var(--danger)'; // 组名为空 / 非法颜色
+    }
+  };
+  create.addEventListener('click', () => void submit());
+  cancel.addEventListener('click', () => {
+    gpNewFormOpen = false;
+    void gpRenderMain();
+  });
+  title.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void submit();
+    }
+  });
+  form.append(title, swatches, create, cancel);
+  queueMicrotask(() => title.focus());
+  return form;
+}
+
+function gpRenameForm(def: TabGroupDef): HTMLElement {
+  const form = el('div', 'gp-form');
+  const title = el('input', 'input') as HTMLInputElement;
+  title.value = def.title;
+  const save = el('button', 'btn btn-primary', gpText('保存', 'Save'));
+  save.type = 'button';
+  const cancel = el('button', 'btn btn-ghost', gpText('取消', 'Cancel'));
+  cancel.type = 'button';
+  const commit = async (): Promise<void> => {
+    const trimmed = title.value.trim();
+    if (!trimmed) {
+      title.style.borderColor = 'var(--danger)';
+      return;
+    }
+    def.title = trimmed;
+    gpRenameOpen = false;
+    await gpSave(def, 'update');
+  };
+  save.addEventListener('click', () => void commit());
+  cancel.addEventListener('click', () => {
+    gpRenameOpen = false;
+    void gpRenderMain();
+  });
+  title.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void commit();
+    }
+  });
+  form.append(title, save, cancel);
+  queueMicrotask(() => title.focus());
+  return form;
+}
+
+function gpEntryRow(entry: GroupEntry): HTMLElement {
+  const row = el('div', 'gp-entry');
+  const main = el('div', 'gp-entry-main');
+  main.append(
+    el('span', 'gp-entry-title', entry.title),
+    el('span', 'gp-entry-url mono', entry.url),
+  );
+  const lock = el('button', `gp-entry-btn${entry.locked ? ' on' : ''}`, entry.locked ? '🔒' : '🔓');
+  lock.type = 'button';
+  lock.title = entry.locked ? gpText('解锁条目', 'Unlock entry') : gpText('锁定条目', 'Lock entry');
+  lock.addEventListener('click', () => void gpToggleLock(entry));
+  const del = el('button', 'gp-entry-btn', '✕');
+  del.type = 'button';
+  del.title = gpText('从组中移除', 'Remove from group');
+  del.addEventListener('click', () => void gpRemoveEntry(entry.id));
+  row.append(main, lock, del);
+  return row;
+}
+
+/** 详情变更的统一出口：写回快照 + 刷新 chips/面板 + 可选推送浏览器侧 */
+async function gpSave(
+  def: TabGroupDef,
+  op?: 'add' | 'remove' | 'reorder' | 'update',
+  entryId?: string,
+): Promise<void> {
+  await gpStore.saveGroup(def);
+  gpDef = def;
+  gpIndex = await gpStore.listGroups();
+  gpRenderChips();
+  await gpRenderMain();
+  if (op) gpPush(op, entryId);
+}
+
+/** 管理页 → 浏览器：组打开时由 SW 实时作用；未打开时 SW no-op（快照为准） */
+function gpPush(op: 'add' | 'remove' | 'reorder' | 'update', entryId?: string): void {
+  if (!gpSelectedId) return;
+  void browser.runtime
+    .sendMessage({ type: 'vipper:group-push', groupId: gpSelectedId, op, entryId })
+    .catch(() => {});
+}
+
+async function gpSelect(id: string): Promise<void> {
+  gpSelectedId = id;
+  gpNewFormOpen = false;
+  gpRenameOpen = false;
+  gpDef = await gpStore.getGroup(id);
+  await gpStore.setLastOpenedGroupId(id);
+  gpRenderChips();
+  await gpRenderMain();
+  gpRenderResults();
+}
+
+async function gpRefreshAll(): Promise<void> {
+  gpIndex = await gpStore.listGroups();
+  if (!gpIndex.some((g) => g.id === gpSelectedId)) gpSelectedId = gpIndex[0]?.id ?? null;
+  gpDef = gpSelectedId ? await gpStore.getGroup(gpSelectedId) : null;
+  if (gpSelectedId) await gpStore.setLastOpenedGroupId(gpSelectedId);
+  gpRenderChips();
+  await gpRenderMain();
+  gpRenderResults();
+}
+
+async function gpEnterView(): Promise<void> {
+  if (!gpInitialized) {
+    gpInitialized = true;
+    const last = await gpStore.getLastOpenedGroupId();
+    gpIndex = await gpStore.listGroups();
+    gpSelectedId = gpIndex.find((g) => g.id === last)?.id ?? gpIndex[0]?.id ?? null;
+    gpDef = gpSelectedId ? await gpStore.getGroup(gpSelectedId) : null;
+  }
+  gpRenderChips();
+  await gpRenderMain();
+  gpRenderResults();
+  // 标签组是纯本地状态（spec story 18）：锁定态不拦，直接可操作
+  if (gateMode === 'unlock') overlay.hidden = true;
+}
+
+async function gpSetColor(color: GroupColor): Promise<void> {
+  if (!gpDef) return;
+  gpDef.color = color;
+  await gpSave(gpDef, 'update');
+}
+
+async function gpDeleteGroup(def: TabGroupDef): Promise<void> {
+  const ok = await confirmDialog({
+    title: gpText(`删除标签组「${def.title}」？`, `Delete tab group “${def.title}”?`),
+    body: gpText(
+      '只删除扩展里的快照，不关闭浏览器中已打开的标签页。',
+      'Deletes the saved snapshot only; open browser tabs are left alone.',
+    ),
+    okLabel: gpText('删除', 'Delete'),
+  });
+  if (!ok) return;
+  await gpStore.deleteGroup(def.id);
+  gpSelectedId = null;
+  gpDef = null;
+  await gpRefreshAll();
+}
+
+async function gpToggleLock(entry: GroupEntry): Promise<void> {
+  if (!gpDef) return;
+  const cur = gpDef.entries.find((e) => e.id === entry.id);
+  if (!cur) return;
+  cur.locked = !cur.locked;
+  await gpSave(gpDef); // 锁定只影响回流，无需推浏览器
+}
+
+async function gpRemoveEntry(entryId: string): Promise<void> {
+  if (!gpDef) return;
+  gpDef.entries = gpDef.entries.filter((e) => e.id !== entryId);
+  await gpSave(gpDef, 'remove', entryId);
+}
+
+/** 回车/点击：把书签 URL 追加到当前组末尾（多 URL 走二级菜单选） */
+function gpPick(b: ListBookmark): void {
+  if (!gpSelectedId || !gpDef) return;
+  const urls = b.urls.map((u) => u.url);
+  if (urls.length === 0) return;
+  if (urls.length === 1) {
+    void gpAppend(urls[0]!, b);
+    return;
+  }
+  showSubmenu(b, (url) => void gpAppend(url, b));
+}
+
+async function gpAppend(rawUrl: string, b: ListBookmark): Promise<void> {
+  if (!gpDef) return;
+  const url = /^[a-z][a-z0-9+.-]*:/i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+  const entry: GroupEntry = {
+    id: crypto.randomUUID(),
+    url,
+    title: b.title.trim() || url,
+    locked: false,
+  };
+  gpDef.entries.push(entry);
+  await gpSave(gpDef, 'add', entry.id);
+  // 用法信号：刷新 lastUsedAt（锁定态 core 拒绝 → 忽略；组操作仍成立）
+  b.last_used_at = Date.now();
+  void client.touch(b.bookmark_id).catch(() => {});
+  gpRenderResults();
+}
+
+function gpFilteredList(): ListBookmark[] {
+  return filterBookmarks(all, gpQuery).filter(
+    (b) => b.status === 'active' && b.urls.length > 0,
+  );
+}
+
+function gpRenderResults(): void {
+  gpMatches = gpFilteredList();
+  const box = $('#gp-results');
+  box.innerHTML = '';
+  if (gpMatches.length === 0) {
+    box.append(el('div', 'empty', gpText('无匹配书签', 'No matching bookmarks')));
+    return;
+  }
+  if (gpResultIdx >= gpMatches.length) gpResultIdx = 0;
+  gpMatches.forEach((b, i) => {
+    const row = el('div', `gp-result${i === gpResultIdx ? ' on' : ''}`);
+    row.append(
+      el('span', 'gp-result-title', b.title),
+      el('span', 'gp-result-url mono', b.urls[0]!.url),
+    );
+    row.addEventListener('click', () => gpPick(b));
+    box.append(row);
+  });
+}
+
+function gpMoveResult(delta: number): void {
+  if (gpMatches.length === 0) return;
+  gpResultIdx = Math.min(gpMatches.length - 1, Math.max(0, gpResultIdx + delta));
+  gpRenderResults();
+  document.querySelector('#gp-results .gp-result.on')?.scrollIntoView({ block: 'nearest' });
+}
+
+function gpMoveChip(delta: number): void {
+  if (gpIndex.length === 0) return;
+  const cur = gpIndex.findIndex((g) => g.id === gpSelectedId);
+  const next = Math.min(gpIndex.length - 1, Math.max(0, (cur === -1 ? 0 : cur) + delta));
+  const id = gpIndex[next]!.id;
+  if (id !== gpSelectedId) void gpSelect(id);
+}
+
+/** 回车打开组：SW 按快照重建 chrome 组并关掉本弹窗 */
+function gpOpenSelected(): void {
+  if (!gpSelectedId) return;
+  void browser.runtime
+    .sendMessage({ type: 'vipper:open-group', groupId: gpSelectedId })
+    .catch(() => {});
+}
+
+function gpCloseForm(): void {
+  gpNewFormOpen = false;
+  gpRenameOpen = false;
+  void gpRenderMain();
 }
 
 function handleGroupsKey(e: KeyboardEvent): void {
+  if (gpFormOpen()) return; // 表单输入不劫持（Esc 由 resolveEscape 处理）
   const action = groupsKey(e, {
     searchFocused: document.activeElement?.id === 'gp-search',
   });
   if (!action) return;
   switch (action.type) {
     case 'move-chip':
-      gpSelectChip(gpChipIdx + action.delta);
+      gpMoveChip(action.delta);
+      break;
+    case 'open-group':
+      gpOpenSelected();
       break;
     case 'focus-search':
       $('#gp-search').focus();
@@ -2156,12 +2542,38 @@ function handleGroupsKey(e: KeyboardEvent): void {
     case 'blur-search':
       ($('#gp-search') as HTMLInputElement).blur();
       break;
-    // open-group / move-result / pick-result：Wave 3 挂载（壳无组数据/结果列表）
-    default:
+    case 'move-result':
+      gpMoveResult(action.delta);
       break;
+    case 'pick-result': {
+      const picked = gpMatches[gpResultIdx];
+      if (picked) gpPick(picked);
+      break;
+    }
   }
   e.preventDefault();
 }
+
+$('#gp-search').addEventListener('input', (e) => {
+  gpQuery = (e.target as HTMLInputElement).value;
+  gpResultIdx = 0;
+  gpRenderResults();
+});
+
+// SW 回流通知（M29）：浏览器侧改写当前组时刷新 chips + 面板
+browser.runtime.onMessage.addListener((message) => {
+  if (message?.type !== 'vipper:group-synced' || typeof message.groupId !== 'string') {
+    return undefined;
+  }
+  const groupId = message.groupId as string;
+  void (async () => {
+    gpIndex = await gpStore.listGroups();
+    if (groupId === gpSelectedId) gpDef = await gpStore.getGroup(groupId);
+    gpRenderChips();
+    await gpRenderMain();
+  })();
+  return undefined;
+});
 
 // ---------- 键盘导航 ----------
 
@@ -2171,7 +2583,7 @@ function keyState(): WuiKeyState {
     confirmOpen: confirmResolve !== null,
     submenuOpen: submenu !== null,
     editing: editing !== false,
-    groupsFormOpen: false, // Wave 3 挂载（壳无表单）
+    groupsFormOpen: gpFormOpen(),
     groupsSearchFocused: document.activeElement?.id === 'gp-search',
   };
 }
@@ -2218,7 +2630,8 @@ document.addEventListener('keydown', (e) => {
         ($('#gp-search') as HTMLInputElement).blur();
         break;
       case 'close-form':
-        break; // Wave 3 挂载（壳无表单）
+        gpCloseForm();
+        break;
       case 'close-window':
         window.close();
         break;
@@ -2428,6 +2841,8 @@ function handleMode(mode: ManageMode): void {
       $('#lock-hint').hidden = false;
       setWritable(false);
       showGate('unlock');
+      // 标签组视图纯本地状态（story 18）：锁定态让开覆盖层
+      if (router.view === 'groups') overlay.hidden = true;
       break;
     case 'unlocked':
       $('#lock-hint').hidden = true;
@@ -2463,6 +2878,7 @@ class DomView implements ManageView {
     if (!mainReady) return;
     renderFilterPops();
     renderResults();
+    gpRenderResults(); // groups 搜索栏与书签列表同源
     if (!editing) void renderDetail();
     renderSettingsTags();
     renderSettingsLinks();

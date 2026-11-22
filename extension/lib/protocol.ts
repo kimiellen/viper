@@ -105,6 +105,12 @@ export type Request =
   | { op: 'delete-record'; bookmark_id: string; name: string }
   /** 三态开关 (story 15): ⛔ / 🔔 / ✅ per client-fingerprint whitelist. */
   | { op: 'set-socket-exposure'; bookmark_id: string; name: string; exposure: SocketExposure }
+  /**
+   * Refresh 使用 时间 (`lastUsedAt`): fired when a bookmark is opened in
+   * the browser or added to a tab group. A usage signal, not an edit —
+   * `updatedAt` is deliberately NOT bumped. Unlocked vault + `full` only.
+   */
+  | { op: 'touch'; bookmark_id: string }
   // ── Vault settings + audit (wave-1 core ops; mirrors wire.rs) ────────
   /** Read the vault settings (自动归档 threshold in days, 0 = off).
    *  Plaintext metadata: readable while locked; `full` capability only. */

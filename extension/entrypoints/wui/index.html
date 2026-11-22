@@ -142,14 +142,10 @@
       </div>
     </div>
 
-    <!-- groups 视图（wui.html#groups）：Wave 2 占位壳——chips 行 + 搜索框 +
-         挂载点；真实组数据与操作由 Wave 3 填进 #groups-mount -->
+    <!-- groups 视图（wui.html#groups）：chips 行（←/→ 选中，回车打开）+ 管理
+         面板（#groups-mount，纯扩展本地状态，保险库锁定态可用）+ 书签搜索栏 -->
     <div class="page" id="page-groups">
-      <div class="toolbar gp-chips" id="gp-chips">
-        <span class="gp-chip on" id="gp-chip-stub"
-          data-zh="（标签组 — Wave 3 挂载）"
-          data-en="(tab groups — Wave 3 mount)">（标签组 — Wave 3 挂载）</span>
-      </div>
+      <div class="toolbar gp-chips" id="gp-chips"></div>
       <div class="gp-body">
         <div class="gp-main" id="groups-mount"></div>
         <div class="gp-side">

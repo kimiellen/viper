@@ -175,6 +175,12 @@ export class ViperClient {
     });
   }
 
+  /** Refresh 使用 时间 (`lastUsedAt`) — bookmark opened in the browser or
+   *  added to a tab group. Usage signal only; `updatedAt` untouched. */
+  touch(bookmarkId: string): Promise<Response> {
+    return this.channel.call({ op: 'touch', bookmark_id: bookmarkId });
+  }
+
   // ── Vault settings + audit (wave-1 core ops). get-settings/read-audit
   // are readable in any vault state; set-settings is a vault write. ────
 

@@ -4,7 +4,10 @@ import { defineBackground } from 'wxt/utils/define-background';
 import { ViperClient } from '../lib/client';
 import { ConfirmWindowManager } from '../lib/confirm-window';
 import { trackVaultWrites, type FlagStore } from '../lib/git-buttons';
-import { LauncherManager } from '../lib/launcher';
+import { createGroupOpener } from '../lib/group-open';
+import { createGroupSync } from '../lib/group-sync';
+import { createGroupsStore, type GroupsStorageLike } from '../lib/groups';
+import { LauncherManager, LAUNCHER_SOURCE_KEY, type LauncherSource } from '../lib/launcher';
 import type { DisplayLike } from '../lib/launcher-size';
 import { NativeChannel, type FrameTransport } from '../lib/native';
 import { PromptWatcher } from '../lib/prompts';
@@ -105,6 +108,99 @@ export default defineBackground(() => {
     wuiUrl: (view) => browser.runtime.getURL(view === 'groups' ? '/wui.html#groups' : '/wui.html'),
   });
 
+  // ---------- 标签组（spec story 18）：纯扩展本地状态，不经过 core ----------
+  // 详情/索引在 storage.local、打开态映射在 storage.session；保险库锁定态
+  // 照样可用（不依赖 native 连接）。回流事件与管理页推送都收敛到 groupSync。
+
+  const groups = createGroupsStore({
+    local: browser.storage.local as unknown as GroupsStorageLike,
+    session: browser.storage.session as unknown as GroupsStorageLike,
+  });
+
+  const groupSync = createGroupSync({
+    groups,
+    tabs: {
+      query: (queryInfo) => browser.tabs.query(queryInfo),
+      create: (props) => browser.tabs.create(props),
+      remove: (tabId) => browser.tabs.remove(tabId),
+      group: (options) =>
+        browser.tabs.group({ groupId: options.groupId, tabIds: options.tabIds }),
+      move: (tabIds, moveProperties) => browser.tabs.move(tabIds, moveProperties),
+      onUpdated: {
+        addListener: (cb) =>
+          browser.tabs.onUpdated.addListener((tabId, changeInfo) =>
+            cb(tabId, {
+              url: changeInfo.url,
+              title: changeInfo.title,
+              groupId: changeInfo.groupId,
+            }),
+          ),
+      },
+      onRemoved: {
+        addListener: (cb) =>
+          browser.tabs.onRemoved.addListener((tabId, info) =>
+            cb(tabId, { isWindowClosing: info.isWindowClosing }),
+          ),
+      },
+      onCreated: { addListener: (cb) => browser.tabs.onCreated.addListener(() => cb()) },
+      onMoved: { addListener: (cb) => browser.tabs.onMoved.addListener(() => cb()) },
+      onAttached: { addListener: (cb) => browser.tabs.onAttached.addListener(() => cb()) },
+      onDetached: { addListener: (cb) => browser.tabs.onDetached.addListener(() => cb()) },
+    },
+    tabGroups: {
+      update: (groupId, props) =>
+        browser.tabGroups.update(groupId, {
+          title: props.title,
+          color: props.color as Browser.tabGroups.Color | undefined,
+        }),
+      onRemoved: {
+        addListener: (cb) => browser.tabGroups.onRemoved.addListener((group) => cb({ id: group.id })),
+      },
+    },
+    // 回流写入后通知 wui 实时刷新（无接收方时忽略）
+    notify: (groupId) => {
+      void browser.runtime
+        .sendMessage({ type: 'vipper:group-synced', groupId })
+        .catch(() => {});
+    },
+  });
+  groupSync.setup();
+
+  const groupOpener = createGroupOpener({
+    groups,
+    tabs: {
+      query: (queryInfo) => browser.tabs.query(queryInfo),
+      create: (props) => browser.tabs.create(props),
+      group: (options) => browser.tabs.group({ tabIds: options.tabIds }),
+      update: (tabId, props) => browser.tabs.update(tabId, props),
+    },
+    windows: {
+      get: async (windowId) =>
+        (await browser.windows.get(windowId)) as unknown as { id?: number },
+      getAll: async (queryInfo) =>
+        (await browser.windows.getAll(
+          (queryInfo?.windowTypes ? { windowTypes: queryInfo.windowTypes } : {}) as never,
+        )) as Array<{ id?: number }>,
+      create: async (data) =>
+        (await browser.windows.create(data as never)) as unknown as {
+          id?: number;
+          tabs?: Array<{ id?: number }>;
+        },
+      remove: (windowId) => browser.windows.remove(windowId),
+      update: (windowId, info) => browser.windows.update(windowId, info),
+    },
+    tabGroups: {
+      get: (groupId) => browser.tabGroups.get(groupId),
+      update: (groupId, props) =>
+        browser.tabGroups.update(groupId, {
+          title: props.title,
+          color: props.color as Browser.tabGroups.Color | undefined,
+          collapsed: props.collapsed,
+        }),
+      query: (queryInfo) => browser.tabGroups.query(queryInfo),
+    },
+  });
+
   let controllerPromise: Promise<SessionController> | null = null;
   // 确认窗管理（vipper §7）：跟踪 windowId→prompt、关窗=拒绝、60s 超时。
   let confirmWindows: ConfirmWindowManager | null = null;
@@ -158,6 +254,32 @@ export default defineBackground(() => {
   }
 
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    // wui groups 视图回车：按快照重建 chrome 组（纯本地状态，锁定态可用）。
+    // 来源窗口优先 sender.tab，回退 launcher 记住的 Alt+. 来源窗口。
+    if (message?.type === 'vipper:open-group' && typeof message.groupId === 'string') {
+      void (async () => {
+        const { [LAUNCHER_SOURCE_KEY]: source } = (await browser.storage.session.get(
+          LAUNCHER_SOURCE_KEY,
+        )) as { [LAUNCHER_SOURCE_KEY]?: LauncherSource };
+        await groupOpener.open(
+          message.groupId as string,
+          sender.tab?.windowId ?? source?.windowId,
+        );
+      })();
+      return undefined;
+    }
+    // wui groups 视图编辑：组打开时实时作用到浏览器标签（M30）。
+    if (message?.type === 'vipper:group-push' && typeof message.groupId === 'string') {
+      const op = message.op as string;
+      if (op === 'add' || op === 'remove' || op === 'reorder' || op === 'update') {
+        groupSync.handleGroupPush(
+          message.groupId,
+          op,
+          typeof message.entryId === 'string' ? message.entryId : undefined,
+        );
+      }
+      return undefined;
+    }
     // wui 回车打开书签：在来源窗口（来源组）开标签并关掉 wui 弹窗。
     if (message?.type === 'viper:open-url' && typeof message.url === 'string') {
       void launcher.openInSource(message.url, sender.tab?.windowId);
