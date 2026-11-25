@@ -2161,8 +2161,9 @@ window.addEventListener('hashchange', () => router.navigate(location.hash));
 
 // ---------- 标签组（spec story 18；vipper wui groups 视图忠实移植） ----------
 //
-// 数据全部在扩展本地（lib/groups.ts）：保险库锁定态照样可用，只有「加入
-// 书签后刷新 lastUsedAt」的 touch 需要 core（锁定态失败即忽略）。
+// 数据全部在扩展本地（lib/groups.ts），但视图与书签视图同门控：未解锁
+// 先弹解锁界面。组数据本身不依赖 core，「加入书签后刷新 lastUsedAt」的
+// touch 锁定态失败即忽略。
 
 const gpStore = createGroupsStore({
   local: browser.storage.local as unknown as GroupsStorageLike,
@@ -3054,8 +3055,6 @@ async function gpEnterView(): Promise<void> {
     selectedGroupId = (groupIdx.some((g) => g.id === last) ? last : groupIdx[0]?.id) ?? null;
   }
   await renderGroupsView();
-  // 标签组是纯本地状态（spec story 18）：锁定态不拦，直接可操作
-  if (gateMode === 'unlock') overlay.hidden = true;
 }
 
 // SW 回流通知（M29）：浏览器侧改写组时刷新 chips + 面板
@@ -3358,8 +3357,6 @@ function handleMode(mode: ManageMode): void {
       $('#lock-hint').hidden = false;
       setWritable(false);
       showGate('unlock');
-      // 标签组视图纯本地状态（story 18）：锁定态让开覆盖层
-      if (router.view === 'groups') overlay.hidden = true;
       break;
     case 'unlocked':
       $('#lock-hint').hidden = true;

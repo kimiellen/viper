@@ -8,5 +8,5 @@
 
 - [x] tab group 快照保存/恢复/管理功能迁移自 vipper
 - [x] 快照仅存 `chrome.storage.local`，不进 vault、不同步
-- [x] 锁定态可用（不依赖 core 解锁状态）
+- [x] 锁定态可用（不依赖 core 解锁状态）—— **修订（2025-11 bug fix）**：groups 视图与书签视图同门控，未解锁先弹解锁界面；快照数据本身仍不依赖 core
 - [x] 现有 vipper 行为的回归测试（协议无关，纯扩展本地）
