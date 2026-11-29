@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn sync_status_clean_tree_and_no_upstream_ref_yields_zero_counts() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(&dir.path().join(".git")).unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
         let bin = mock_git_script(
             dir.path(),
             "if [ \"$1\" = \"status\" ]; then exit 0; fi\n\
@@ -715,7 +715,7 @@ mod tests {
         }
         let out = init(bin, dir.path()).unwrap();
         assert_eq!(out.exit_code, 0, "{}", out.stderr);
-        assert_eq!(status(dir.path()).0, true);
+        assert!(status(dir.path()).0);
         std::fs::write(dir.path().join("vault.json"), "{}\n").unwrap();
         // Local identity (the repo, not the global config — tests must
         // not depend on the developer's ~/.gitconfig).

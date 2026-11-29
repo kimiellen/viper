@@ -108,6 +108,11 @@ impl AuditLog {
         self.entries.len()
     }
 
+    /// Whether no entries are retained.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// The last `limit` retained entries, NEWEST first (the `read-audit`
     /// op's view of the rolling log).
     pub fn latest(&self, limit: usize) -> Vec<AuditEntry> {

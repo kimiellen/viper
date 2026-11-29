@@ -468,7 +468,7 @@ fn queued_fetch_resumes_per_policy_after_unlock() {
     // (✅ would auto-issue; digest ambiguity #5 resolved as re-raise).
     let rig = Rig::spawn(None);
     let shim = rig.approved_shim();
-    let cli = rig.approved_cli(&shim);
+    let _cli = rig.approved_cli(&shim);
     let reference = rig.provision(&shim);
     rig.set_exposure(
         &shim,

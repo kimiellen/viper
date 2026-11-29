@@ -3,11 +3,11 @@
 //!
 //! - `export-plaintext`: unlocked only; the core decrypts every `$enc`
 //!   field and returns the deliberately-unencrypted document.
-//! - `import-plaintext`: the whole document is validated first (structure
-//!   + global title uniqueness + per-bookmark record-name uniqueness —
-//!   iron rule 3); a bad file writes NOT A SINGLE BYTE. On success the
-//!   sensitive fields are re-encrypted under the CURRENT key and the
-//!   vault is atomically replaced.
+//! - `import-plaintext`: the whole document is validated first
+//!   (structure + global title uniqueness + per-bookmark record-name
+//!   uniqueness — iron rule 3); a bad file writes NOT A SINGLE BYTE.
+//!   On success the sensitive fields are re-encrypted under the CURRENT
+//!   key and the vault is atomically replaced.
 //! - `destroy-vault`: the clear-local-data step of the password-change
 //!   flow (clear → create → import).
 //! - Export, import and destroy are audit-logged.

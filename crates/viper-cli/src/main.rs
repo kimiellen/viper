@@ -511,14 +511,9 @@ fn native_shim() -> Result<(), String> {
         .map_err(|e| format!("cannot clone the core socket: {e}"))?;
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin();
-        loop {
-            match channel::read_frame(&mut stdin) {
-                Ok(frame) => {
-                    if channel::write_frame(&mut to_core, &frame).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(frame) = channel::read_frame(&mut stdin) {
+            if channel::write_frame(&mut to_core, &frame).is_err() {
+                break;
             }
         }
         // The extension hung up: wake the core→extension loop via EOF.
@@ -529,14 +524,9 @@ fn native_shim() -> Result<(), String> {
     // loop ends the process exits (Chrome respawns on the next
     // connectNative).
     let mut from_core = stream;
-    loop {
-        match channel::read_frame(&mut from_core) {
-            Ok(frame) => {
-                if channel::write_frame(&mut stdout, &frame).is_err() {
-                    break;
-                }
-            }
-            Err(_) => break,
+    while let Ok(frame) = channel::read_frame(&mut from_core) {
+        if channel::write_frame(&mut stdout, &frame).is_err() {
+            break;
         }
     }
     Ok(())
