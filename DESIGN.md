@@ -70,6 +70,7 @@ viper 是个人密码与私密信息管理系统，类似 1Password，严格单�
 - **配对与能力矩阵**：新客户端首次连接登记指纹，状态"待批准"，须用户**带外**亲手批准：`viper-cli pairing approve <fingerprint>`。`clients.json` 绑定「指纹 → 能力等级」：shim 专属身份 = `full`；其余 cli 客户端 = `get-exposed`。吊销 = 删除指纹。该矩阵是管理边界，不是安全边界（ADR-0003，见 §13）。
 - **首跑序列**：部署脚本安装二进制 + native messaging manifest → core 启动（无 vault，待建库态）→ 首次打开扩展，Chrome 拉起 shim → shim 触发配对登记 → 用户执行 `viper-cli pairing approve`（部署脚本提示）→ shim 获得 `full` → 扩展弹出"创建主密码" → core 初始化 vault。
 - **core 生命周期**：Linux 由 `systemd --user` 拉起，macOS 由 launchd LaunchAgent 拉起。
+- **本地软件接入**：三种消费模式按安全优先排序——密码命令（`get` stdout）/ fd 进程替换注入 / `viper-cli run` env 注入——见 [docs/external-integration.md](./docs/external-integration.md)。
 
 ---
 

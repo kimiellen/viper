@@ -42,6 +42,9 @@ _Avoid_: 条目路径（初稿用语，基于可变 title，已废弃）
 **扩展**:
 浏览器侧 UI（Chrome MV3），viper 的管理后台：管理页、自动填充、保存拦截、tab 管理、解锁/落锁、git 操作按钮、明文导出。
 
+**消费模式**:
+本地软件从 viper 取密的三种形态，按安全优先排序：① 密码命令（`viper-cli get` 写 stdout）② fd/进程替换注入 ③ `viper-cli run` env 注入。用法与代价见 docs/external-integration.md。
+
 ### 安全
 
 **配对（pairing）**:

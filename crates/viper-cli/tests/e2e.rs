@@ -332,6 +332,214 @@ fn cli_without_core_fails_clearly() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot reach viper-core"));
 }
 
+/// Whitelist the cli fingerprint on a record (extension path at
+/// protocol level, via the shim) so `get`/`run` fetches succeed.
+fn whitelist(rig: &Rig, reference: &str) {
+    let (bookmark_id, name) = reference.split_once('/').unwrap();
+    assert_eq!(
+        rig.shim_call(&Request::SetSocketExposure {
+            bookmark_id: bookmark_id.into(),
+            name: name.into(),
+            exposure: viper_vault::model::SocketExposure::allow(vec![rig.cli_fingerprint()]),
+        }),
+        Response::Ok
+    );
+}
+
+/// 消费模式 3 (docs/external-integration.md, spec story 45): `run`
+/// fetches each `-e` serially, injects them into the child's
+/// environment, and execs the child — the shell observes the child's
+/// own exit status (here 42), not a cli-invented one.
+#[test]
+fn run_injects_env_and_passes_through_exit_status() {
+    let rig = Rig::start();
+    let reference = rig.provision();
+    rig.approve(&rig.cli_fingerprint());
+    whitelist(&rig, &reference);
+    let Response::PutSecret {
+        reference: second,
+    } = rig.shim_call(&Request::PutSecret {
+        bookmark_title: "deploy box".into(),
+        record_name: "token".into(),
+        content: "t0k3n".into(),
+    })
+    else {
+        panic!("second put-secret failed")
+    };
+    whitelist(&rig, &second);
+
+    let out = rig.cli(
+        &[
+            "run",
+            "-e",
+            &format!("MY_KEY={reference}"),
+            "--env",
+            &format!("DEPLOY_TOKEN={second}"),
+            "--",
+            "sh",
+            "-c",
+            "printf '%s/%s' \"$MY_KEY\" \"$DEPLOY_TOKEN\"; exit 42",
+        ],
+        "",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "s3cr3t-value/t0k3n",
+        "both -e values injected: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(42), "child exit status passed through");
+}
+
+/// A failed fetch aborts the whole command BEFORE the child starts
+/// (never launch with half an environment); exit 1, naming the VAR.
+#[test]
+fn run_aborts_before_spawn_on_fetch_failure() {
+    let rig = Rig::start();
+    let reference = rig.provision();
+    rig.approve(&rig.cli_fingerprint());
+    whitelist(&rig, &reference);
+
+    let out = rig.cli(
+        &[
+            "run",
+            "-e",
+            &format!("GOOD={reference}"),
+            "-e",
+            "MY_KEY=00000000-0000-4000-8000-000000000000/nope",
+            "--",
+            "sh",
+            "-c",
+            "echo SHOULD_NOT_RUN",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "fetch failure exits 1");
+    assert!(
+        out.stdout.is_empty(),
+        "child must not start: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("MY_KEY"), "error names the VAR: {stderr}");
+    assert!(stderr.contains("no bookmark"), "root cause kept: {stderr}");
+}
+
+/// Locked fetches QUEUE (§7.4): `run` blocks until unlock, then execs
+/// the child with the secret — the autostart scenario that vipper made
+/// callers poll around.
+#[test]
+fn run_queues_while_locked_and_resumes_after_unlock() {
+    let rig = Rig::start();
+    let reference = rig.provision();
+    rig.approve(&rig.cli_fingerprint());
+    whitelist(&rig, &reference);
+    assert_eq!(rig.shim_call(&Request::Lock), Response::Ok);
+
+    let out = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            rig.cli(
+                &[
+                    "run",
+                    "-e",
+                    &format!("MY_KEY={reference}"),
+                    "--",
+                    "sh",
+                    "-c",
+                    "printf %s \"$MY_KEY\"",
+                ],
+                "",
+            )
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            rig.shim_call(&Request::Unlock {
+                master_password: "pw".into(),
+            }),
+            Response::Ok
+        );
+        handle.join().unwrap()
+    });
+    assert!(
+        out.status.success(),
+        "queued run must resume after unlock: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "s3cr3t-value");
+}
+
+/// `run --wait N` bounds EACH fetch (spec story 45;
+/// docs/external-integration.md 模式 3): locked and unbounded by
+/// unlock, the fetch times out and the child never starts.
+#[test]
+fn run_wait_times_out_while_locked() {
+    let rig = Rig::start();
+    let reference = rig.provision();
+    rig.approve(&rig.cli_fingerprint());
+    whitelist(&rig, &reference);
+    assert_eq!(rig.shim_call(&Request::Lock), Response::Ok);
+
+    let started = Instant::now();
+    let out = rig.cli(
+        &[
+            "run",
+            "--wait",
+            "1",
+            "-e",
+            &format!("MY_KEY={reference}"),
+            "--",
+            "sh",
+            "-c",
+            "echo SHOULD_NOT_RUN",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "child must not start");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("MY_KEY"), "error names the VAR: {stderr}");
+    assert!(
+        stderr.contains("timed out after 1s"),
+        "wait-timeout error: {stderr}"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// Usage errors exit 2, before any network I/O (no core needed):
+/// malformed/missing `-e`, invalid or duplicated VAR, missing `--`.
+#[test]
+fn run_usage_errors_exit_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_viper-cli"))
+            .args(args)
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_RUNTIME_DIR", tmp.path().join("run"))
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["run"][..],                                        // no -e, no --
+        &["run", "--", "true"][..],                          // -- without any -e
+        &["run", "-e", "A=x/y"][..],                         // -e without --
+        &["run", "-e"][..],                                  // -e without a value
+        &["run", "-e", "1BAD=x/y", "--", "true"][..],        // invalid VAR name
+        &["run", "-e", "A B=x/y", "--", "true"][..],         // invalid VAR name
+        &["run", "-e", "A=x/1", "-e", "A=x/2", "--", "true"][..], // duplicate VAR
+        &["run", "-e", "A=x/y", "--wat", "1", "--", "true"][..], // unknown flag
+        &["run", "--wait", "--", "true"][..],                // --wait without a number
+    ] {
+        let out = run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} must be a usage error, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 /// Review fix 2 (spec stories 20/24; tickets 03/13): after the shim is
 /// approved, pairing administration still works from the plain
 /// (never-approved) cli identity — `pairing list` discovers pending
