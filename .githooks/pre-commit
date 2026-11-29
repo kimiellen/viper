@@ -1,0 +1,11 @@
+#!/bin/sh
+# viper pre-commit 门禁：clippy（deny warnings）+ 全量测试。
+# 首次克隆后启用：git config core.hooksPath .githooks
+# 紧急跳过：git commit --no-verify（慎用，跳过即失去门禁意义）。
+set -e
+ROOT="$(git rev-parse --show-toplevel)"
+# 沙箱中 ~/.cargo 只读；仓库内 .cargo-home 已 gitignore。
+export CARGO_HOME="${CARGO_HOME:-$ROOT/.cargo-home}"
+cd "$ROOT"
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
