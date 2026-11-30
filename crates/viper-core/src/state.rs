@@ -61,6 +61,14 @@ enum Runtime {
     /// Vault exists; key material zeroed. Plaintext metadata stays
     /// readable; secret fetches QUEUE until unlock (§7.4).
     Locked(Vault),
+    /// 待恢复态 (DESIGN.md §7.2): a PAM pass-through unlock in `login`
+    /// mode derived a wrong key (the login password changed). Pure
+    /// in-memory state — a core restart falls back to `Locked`. Behaves
+    /// like `Locked` (metadata readable, fetches queue); a manual unlock
+    /// with the current master password recovers it, the recovery
+    /// contract (ADR-0001) is the last resort. Never a retry storm,
+    /// never a new vault.
+    RecoveryPending(Vault),
     /// Unlocked; the key lives in memory only.
     Unlocked(Unlocked),
     /// vault.json failed to parse at startup: read-only error state. The
@@ -246,7 +254,7 @@ impl Core {
         }
         let vault = match &self.runtime {
             Runtime::Unlocked(u) => &u.vault,
-            Runtime::Locked(vault) => vault,
+            Runtime::Locked(vault) | Runtime::RecoveryPending(vault) => vault,
             // No in-memory vault to flush (never created, or the read-only
             // error state where writing is forbidden anyway).
             Runtime::NoVault | Runtime::Corrupt(_) => {
@@ -272,6 +280,7 @@ impl Core {
         match &self.runtime {
             Runtime::NoVault => VaultState::NoVault,
             Runtime::Locked(_) => VaultState::Locked,
+            Runtime::RecoveryPending(_) => VaultState::RecoveryPending,
             Runtime::Unlocked(_) => VaultState::Unlocked,
             Runtime::Corrupt(_) => VaultState::Corrupt,
         }
@@ -340,16 +349,32 @@ impl Core {
                 ),
             );
         };
-        // Capability matrix (ADR-0003): get-exposed clients may `get` by
-        // 条目引用 only — no list/enumeration, no management operations.
-        if capability == Capability::GetExposed
-            && !matches!(request, Request::Status | Request::Get { .. })
-        {
-            return error(
-                ErrorCode::Forbidden,
-                "client capability is get-exposed: only `get` by 条目引用 is allowed \
-                 (no list, no management operations)",
-            );
+        // Capability matrix (ADR-0003): `get-exposed` clients may `get`
+        // by 条目引用 only — no list/enumeration, no management;
+        // `session-unlock` clients (the PAM channel, DESIGN.md §7.2) may
+        // only `status` and `unlock` — no secret reads at all.
+        let allowed = match capability {
+            Capability::Full => true,
+            Capability::GetExposed => matches!(request, Request::Status | Request::Get { .. }),
+            Capability::SessionUnlock => {
+                matches!(request, Request::Status | Request::Unlock { .. })
+            }
+        };
+        if !allowed {
+            let message = match capability {
+                Capability::Full => unreachable!("full clients are never refused"),
+                Capability::GetExposed => {
+                    "client capability is get-exposed: only `get` by 条目引用 is allowed \
+                     (no list, no management operations)"
+                        .to_string()
+                }
+                Capability::SessionUnlock => {
+                    "client capability is session-unlock: only `status` and `unlock` are \
+                     allowed (the PAM channel never reads secrets)"
+                        .to_string()
+                }
+            };
+            return error(ErrorCode::Forbidden, message);
         }
         match request {
             Request::Status => Response::Status {
@@ -357,7 +382,7 @@ impl Core {
                 unlock_mode: self.unlock_mode,
             },
             Request::Create { master_password } => self.create(master_password),
-            Request::Unlock { master_password } => self.unlock(master_password),
+            Request::Unlock { master_password } => self.unlock(master_password, capability),
             Request::Lock => self.lock(),
             Request::PutSecret {
                 bookmark_title,
@@ -372,13 +397,25 @@ impl Core {
                 // instead (§7.4 queueing via `handle_get`).
                 match self.get_attempt(reference, client, capability) {
                     GetAttempt::Done(response) => response,
-                    GetAttempt::Queued(QueueReason::Locked) => error(
-                        ErrorCode::Locked,
-                        format!(
-                            "vault is locked; the fetch of {reference} queues until unlock \
-                             (`viper-cli get` blocks; `--wait N` bounds the wait)"
-                        ),
-                    ),
+                    GetAttempt::Queued(QueueReason::Locked) => {
+                        if matches!(&self.runtime, Runtime::RecoveryPending(_)) {
+                            error(
+                                ErrorCode::RecoveryPending,
+                                format!(
+                                    "vault is in the 待恢复 state (the login password changed); \
+                                     the fetch of {reference} queues until a manual unlock"
+                                ),
+                            )
+                        } else {
+                            error(
+                                ErrorCode::Locked,
+                                format!(
+                                    "vault is locked; the fetch of {reference} queues until unlock \
+                                     (`viper-cli get` blocks; `--wait N` bounds the wait)"
+                                ),
+                            )
+                        }
+                    }
                     GetAttempt::Queued(QueueReason::Prompt) => error(
                         ErrorCode::ApprovalPending,
                         format!("fetch of {reference} awaits a 🔔 decision in the extension"),
@@ -592,6 +629,7 @@ impl Core {
                         capability: record.capability.map(|c| match c {
                             Capability::Full => "full".to_string(),
                             Capability::GetExposed => "get-exposed".to_string(),
+                            Capability::SessionUnlock => "session-unlock".to_string(),
                         }),
                     }
                 })
@@ -605,8 +643,11 @@ impl Core {
     /// `full`; everything else is `get-exposed`.
     fn approve_client(&mut self, _caller: &str, target: &str) -> Response {
         let shim = clients::shim_fingerprint(self.store.dir());
+        let pam = clients::pam_fingerprint(self.store.dir());
         let capability = if shim.as_deref() == Some(target) {
             Capability::Full
+        } else if pam.as_deref() == Some(target) {
+            Capability::SessionUnlock
         } else {
             Capability::GetExposed
         };
@@ -645,7 +686,7 @@ impl Core {
     /// listable/searchable; ciphertext fields never appear here).
     fn list(&self) -> Response {
         let vault = match &self.runtime {
-            Runtime::Locked(vault) => vault,
+            Runtime::Locked(vault) | Runtime::RecoveryPending(vault) => vault,
             Runtime::Unlocked(u) => &u.vault,
             Runtime::NoVault => {
                 return error(ErrorCode::NoVault, "no vault exists; create one first")
@@ -672,6 +713,10 @@ impl Core {
         match &mut self.runtime {
             Runtime::Unlocked(u) => Ok(u),
             Runtime::Locked(_) => Err(error(ErrorCode::Locked, "vault is locked; unlock first")),
+            Runtime::RecoveryPending(_) => Err(error(
+                ErrorCode::RecoveryPending,
+                "vault is in the 待恢复 state: the login password no longer derives the key;                  unlock manually with the current master password                  (or follow the recovery contract, ADR-0001)",
+            )),
             Runtime::NoVault => {
                 Err(error(ErrorCode::NoVault, "no vault exists; create one first"))
             }
@@ -689,7 +734,7 @@ impl Core {
     fn write_through(&mut self) -> Option<Response> {
         let vault = match &self.runtime {
             Runtime::Unlocked(u) => &u.vault,
-            Runtime::Locked(vault) => vault,
+            Runtime::Locked(vault) | Runtime::RecoveryPending(vault) => vault,
             Runtime::NoVault | Runtime::Corrupt(_) => return None,
         };
         match self.store.store(vault) {
@@ -1118,7 +1163,7 @@ impl Core {
     /// vault state, if any vault exists.
     fn auto_archive_days(&self) -> Option<u64> {
         let vault = match &self.runtime {
-            Runtime::Locked(vault) => vault,
+            Runtime::Locked(vault) | Runtime::RecoveryPending(vault) => vault,
             Runtime::Unlocked(u) => &u.vault,
             Runtime::NoVault | Runtime::Corrupt(_) => return None,
         };
@@ -1184,7 +1229,7 @@ impl Core {
         }
         let cutoff = now_ms().saturating_sub(days.saturating_mul(86_400_000));
         let vault = match &mut self.runtime {
-            Runtime::Locked(vault) => vault,
+            Runtime::Locked(vault) | Runtime::RecoveryPending(vault) => vault,
             Runtime::Unlocked(u) => &mut u.vault,
             Runtime::NoVault | Runtime::Corrupt(_) => return 0,
         };
@@ -1587,9 +1632,9 @@ impl Core {
         Response::Ok
     }
 
-    fn unlock(&mut self, master_password: &str) -> Response {
+    fn unlock(&mut self, master_password: &str, capability: Capability) -> Response {
         let vault = match &self.runtime {
-            Runtime::Locked(vault) => vault,
+            Runtime::Locked(vault) | Runtime::RecoveryPending(vault) => vault,
             Runtime::NoVault => {
                 return error(ErrorCode::NoVault, "no vault exists; create one first")
             }
@@ -1613,6 +1658,21 @@ impl Core {
         // first encrypted field; an empty vault cannot be verified.
         if let Some(envelope) = first_encrypted_field(vault) {
             if decrypt_field(&key, envelope).is_err() {
+                // 待恢复态 (DESIGN.md §7.2): ONLY the PAM pass-through
+                // path (session-unlock capability) in `login` mode enters
+                // it — the captured login password no longer derives the
+                // key (the password changed). A manual attempt stays an
+                // ordinary wrong-password error.
+                if capability == Capability::SessionUnlock && self.unlock_mode == UnlockMode::Login
+                {
+                    self.runtime = Runtime::RecoveryPending(vault.clone());
+                    return error(
+                        ErrorCode::RecoveryPending,
+                        "the login password no longer derives the vault key (it changed since \
+                         the vault was created): entering 待恢复 state — unlock manually with \
+                         the current master password or follow the recovery contract (ADR-0001)",
+                    );
+                }
                 return error(ErrorCode::WrongPassword, "wrong master password");
             }
         }
@@ -1657,6 +1717,10 @@ impl Core {
                 }
             }
             Runtime::Locked(_) => error(ErrorCode::Locked, "vault is locked; unlock first"),
+            Runtime::RecoveryPending(_) => error(
+                ErrorCode::RecoveryPending,
+                "vault is in the 待恢复 state; unlock manually first",
+            ),
             Runtime::NoVault => {
                 error(ErrorCode::NoVault, "no vault exists; create one first")
             }
@@ -1763,6 +1827,12 @@ impl Core {
         let unlocked = match &mut self.runtime {
             Runtime::Unlocked(u) => u,
             Runtime::Locked(_) => return error(ErrorCode::Locked, "vault is locked; unlock first"),
+            Runtime::RecoveryPending(_) => {
+                return error(
+                    ErrorCode::RecoveryPending,
+                    "vault is in the 待恢复 state; unlock manually first",
+                )
+            }
             Runtime::NoVault => {
                 return error(ErrorCode::NoVault, "no vault exists; create one first")
             }
@@ -1906,7 +1976,10 @@ impl Core {
         let phase1 = {
             let unlocked = match &self.runtime {
                 Runtime::Unlocked(u) => u,
-                Runtime::Locked(_) => return GetAttempt::Queued(QueueReason::Locked),
+                // §7.4: locked (and 待恢复) fetches QUEUE, not error.
+                Runtime::Locked(_) | Runtime::RecoveryPending(_) => {
+                    return GetAttempt::Queued(QueueReason::Locked)
+                }
                 Runtime::NoVault => {
                     self.audit(client, reference, ErrorCode::NoVault.as_str());
                     return GetAttempt::Done(error(
@@ -2158,6 +2231,14 @@ impl Core {
                 return error(
                     ErrorCode::Locked,
                     format!("vault is locked; cannot fetch accounts for {bookmark_id}"),
+                );
+            }
+            Runtime::RecoveryPending(_) => {
+                return error(
+                    ErrorCode::RecoveryPending,
+                    format!(
+                        "vault is in the 待恢复 state; cannot fetch accounts for {bookmark_id}"
+                    ),
                 );
             }
             Runtime::NoVault => {
@@ -2603,6 +2684,260 @@ mod tests {
                 unlock_mode: UnlockMode::Login
             }
         );
+    }
+
+    /// A login-mode core with an approved `full` shim client and an
+    /// approved `session-unlock` PAM-identity client, plus an unlocked
+    /// vault holding one secret.
+    fn core_with_pam_client() -> (Core, tempfile::TempDir, String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let shim_fp = shim.fingerprint();
+        let pam = Identity::generate();
+        pam.save(&dir.path().join("pam.identity")).unwrap();
+        let pam_fp = pam.fingerprint();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let mut core = Core::boot_with_mode(store, KdfParams::for_testing(), UnlockMode::Login);
+        core.register_client(&shim_fp, "test shim");
+        assert_eq!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: shim_fp.clone()
+                },
+                &shim_fp
+            ),
+            Response::Ok,
+            "bootstrap approval"
+        );
+        core.register_client(&pam_fp, "pam_viper");
+        assert_eq!(
+            core.handle(
+                &Request::ApproveClient {
+                    fingerprint: pam_fp.clone()
+                },
+                &shim_fp
+            ),
+            Response::Ok,
+            "PAM identity approval"
+        );
+        assert_eq!(
+            core.handle(
+                &Request::Create {
+                    master_password: "pw".into()
+                },
+                &shim_fp
+            ),
+            Response::Ok
+        );
+        let Response::PutSecret { reference } = put(&mut core, &shim_fp, "email", "api-key", "s3cr3t") else {
+            panic!("put failed")
+        };
+        (core, dir, shim_fp, pam_fp, reference)
+    }
+
+    /// 待恢复态 lifecycle (DESIGN.md §7.2): entered ONLY by a failed PAM
+    /// pass-through unlock in login mode; metadata stays readable, writes
+    /// are refused loudly, manual unlock with the right password recovers.
+    #[test]
+    fn pam_unlock_failure_enters_recovery_pending_and_manual_recovers() {
+        let (mut core, _dir, shim_fp, pam_fp, reference) = core_with_pam_client();
+        assert_eq!(core.handle(&Request::Lock, &shim_fp), Response::Ok);
+
+        // PAM path, wrong (changed) login password → 待恢复态.
+        let response = core.handle(
+            &Request::Unlock {
+                master_password: "changed-login-pw".into(),
+            },
+            &pam_fp,
+        );
+        assert!(
+            matches!(
+                response,
+                Response::Error {
+                    code: ErrorCode::RecoveryPending,
+                    ..
+                }
+            ),
+            "PAM unlock failure must enter 待恢复态, got {response:?}"
+        );
+        assert_eq!(core.state(), VaultState::RecoveryPending);
+        assert_eq!(
+            core.handle(&Request::Status, &shim_fp),
+            Response::Status {
+                state: VaultState::RecoveryPending,
+                unlock_mode: UnlockMode::Login
+            }
+        );
+
+        // §7.4 unchanged: plaintext metadata stays readable…
+        let Response::List { bookmarks } = core.handle(&Request::List, &shim_fp) else {
+            panic!("list failed in 待恢复态")
+        };
+        assert_eq!(bookmarks.len(), 1);
+        // …fetches queue (single-attempt view reports the state loudly)…
+        assert!(
+            matches!(
+                get(&mut core, &shim_fp, &reference),
+                Response::Error {
+                    code: ErrorCode::RecoveryPending,
+                    ..
+                }
+            ),
+            "single-attempt get must surface the recovery-pending code"
+        );
+        // …and writes are refused with the same loud code.
+        assert!(
+            matches!(
+                put(&mut core, &shim_fp, "other", "n", "v"),
+                Response::Error {
+                    code: ErrorCode::RecoveryPending,
+                    ..
+                }
+            ),
+            "writes must be refused in 待恢复态"
+        );
+
+        // A manual WRONG password is an ordinary error, not a state change.
+        assert!(
+            matches!(
+                core.handle(
+                    &Request::Unlock {
+                        master_password: "nope".into()
+                    },
+                    &shim_fp
+                ),
+                Response::Error {
+                    code: ErrorCode::WrongPassword,
+                    ..
+                }
+            )
+        );
+        assert_eq!(core.state(), VaultState::RecoveryPending);
+
+        // Manual unlock with the current master password recovers.
+        assert_eq!(
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &shim_fp
+            ),
+            Response::Ok
+        );
+        assert_eq!(core.state(), VaultState::Unlocked);
+        assert!(matches!(
+            get(&mut core, &shim_fp, &reference),
+            Response::Secret { .. }
+        ));
+    }
+
+    /// In `manual` mode a failed PAM-path unlock is an ordinary
+    /// wrong-password error — 待恢复态 only exists in `login` mode.
+    #[test]
+    fn pam_unlock_failure_in_manual_mode_is_plain_wrong_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let shim_fp = shim.fingerprint();
+        let pam = Identity::generate();
+        pam.save(&dir.path().join("pam.identity")).unwrap();
+        let pam_fp = pam.fingerprint();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let mut core = Core::boot(store, KdfParams::for_testing());
+        core.register_client(&shim_fp, "test shim");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: shim_fp.clone(),
+            },
+            &shim_fp,
+        );
+        core.register_client(&pam_fp, "pam_viper");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: pam_fp.clone(),
+            },
+            &shim_fp,
+        );
+        core.handle(
+            &Request::Create {
+                master_password: "pw".into(),
+            },
+            &shim_fp,
+        );
+        put(&mut core, &shim_fp, "email", "api-key", "s3cr3t");
+        assert_eq!(core.handle(&Request::Lock, &shim_fp), Response::Ok);
+        assert!(
+            matches!(
+                core.handle(
+                    &Request::Unlock {
+                        master_password: "nope".into()
+                    },
+                    &pam_fp
+                ),
+                Response::Error {
+                    code: ErrorCode::WrongPassword,
+                    ..
+                }
+            )
+        );
+        assert_eq!(core.state(), VaultState::Locked);
+    }
+
+    /// The `session-unlock` capability (DESIGN.md §8): the PAM identity
+    /// derives it at approval; it covers `status` + `unlock` only — no
+    /// secret reads, no management.
+    #[test]
+    fn session_unlock_capability_covers_only_status_and_unlock() {
+        let (mut core, _dir, shim_fp, pam_fp, _reference) = core_with_pam_client();
+        // The pairing registry projection reports the derived capability.
+        let Response::Clients { clients } = core.handle(&Request::ListClients, &shim_fp) else {
+            panic!("list-clients failed")
+        };
+        let pam_record = clients
+            .iter()
+            .find(|c| c.fingerprint == pam_fp)
+            .expect("pam client registered");
+        assert_eq!(pam_record.capability.as_deref(), Some("session-unlock"));
+
+        // status + unlock are allowed…
+        assert!(matches!(
+            core.handle(&Request::Status, &pam_fp),
+            Response::Status { .. }
+        ));
+        assert_eq!(core.handle(&Request::Lock, &shim_fp), Response::Ok);
+        assert_eq!(
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &pam_fp
+            ),
+            Response::Ok
+        );
+        // …everything else is forbidden.
+        for request in [
+            Request::List,
+            Request::Get {
+                reference: "x/y".into(),
+                wait_seconds: None,
+            },
+            Request::Create {
+                master_password: "pw".into(),
+            },
+            Request::Lock,
+        ] {
+            assert!(
+                matches!(
+                    core.handle(&request, &pam_fp),
+                    Response::Error {
+                        code: ErrorCode::Forbidden,
+                        ..
+                    }
+                ),
+                "{request:?} must be forbidden for a session-unlock client"
+            );
+        }
     }
 
     #[test]

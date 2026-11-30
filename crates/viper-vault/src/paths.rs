@@ -49,6 +49,15 @@ pub fn shim_identity_path() -> PathBuf {
     data_dir().join("shim.identity")
 }
 
+/// The PAM channel's dedicated identity private key (0600) — the client
+/// the capability matrix binds `session-unlock` to (DESIGN.md §7.2/§8).
+/// `pam_viper.so` reads it to prove its identity to the core (as the user
+/// after setuid in the sddm context); the core derives the fingerprint at
+/// approval time, mirroring the shim identity mechanism.
+pub fn pam_identity_path() -> PathBuf {
+    data_dir().join("pam.identity")
+}
+
 fn basedir(env_var: &str, fallback_suffix: &str) -> PathBuf {
     let env = std::env::var_os(env_var).map(PathBuf::from);
     basedir_from(env, home_dir(), fallback_suffix)

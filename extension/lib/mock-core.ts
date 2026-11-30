@@ -177,6 +177,28 @@ export class MockCore {
     this.unlockMode = mode;
   }
 
+  /**
+   * Test hook: a PAM pass-through unlock attempt (DESIGN.md §7.2). A
+   * wrong (changed) login password enters 待恢复态 — mirroring the real
+   * core, where this happens ONLY for the session-unlock (PAM) path in
+   * login mode; the right password unlocks and resumes queued fetches.
+   */
+  simulateSessionUnlock(password: string): Response {
+    if (password !== this.password) {
+      this.state = 'recovery-pending';
+      return {
+        result: 'error',
+        code: 'recovery-pending',
+        message: 'the login password no longer derives the vault key: entering 待恢复 state',
+      };
+    }
+    this.state = 'unlocked';
+    const queued = this.queuedGets;
+    this.queuedGets = [];
+    for (const g of queued) this.trySimulatedGet(g.client, g.reference, g.resolve);
+    return { result: 'ok' };
+  }
+
   /** Test hook: set the git state the mock reports (repo, remote, dirty
    *  tree, ahead/behind counts) as `git init`/commits/fetches by hand
    *  would leave it. */
@@ -211,8 +233,8 @@ export class MockCore {
     reference: string,
     resolve: (response: Response) => void,
   ): void {
-    if (this.state === 'locked') {
-      // §7.4: queue, do not error; resumes on unlock.
+    if (this.state === 'locked' || this.state === 'recovery-pending') {
+      // §7.4: queue, do not error; resumes on unlock (待恢复态 included).
       this.queuedGets.push({ client, reference, resolve });
       return;
     }
@@ -303,6 +325,16 @@ export class MockCore {
   private lockedOrNoVault(): Response | null {
     if (this.state === 'locked') {
       return { result: 'error', code: 'locked', message: 'vault is locked; unlock first' };
+    }
+    if (this.state === 'recovery-pending') {
+      // 待恢复态 (DESIGN.md §7.2): loud guidance, never silent.
+      return {
+        result: 'error',
+        code: 'recovery-pending',
+        message:
+          'vault is in the 待恢复 state: the login password no longer derives the key; ' +
+          'unlock manually with the current master password (or follow the recovery contract)',
+      };
     }
     if (this.state !== 'unlocked') {
       return { result: 'error', code: 'no-vault', message: 'no vault exists; create one first' };

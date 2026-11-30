@@ -125,7 +125,7 @@ export class ManageModel {
     this.view.setMode(
       this.state === 'unlocked'
         ? 'unlocked'
-        : this.state === 'locked'
+        : this.state === 'locked' || this.state === 'recovery-pending'
           ? 'locked'
           : this.state === 'no-vault'
             ? 'no-vault'
@@ -137,7 +137,17 @@ export class ManageModel {
       this.view.setError('vault.json failed to parse; the core is in read-only error state.');
       return;
     }
-    if (this.state !== 'unlocked' && this.state !== 'locked') return;
+    // 待恢复态 banner (DESIGN.md §7.2): the unlock form renders as for
+    // `locked` (manual unlock is the recovery path); metadata browsing
+    // stays available below. Loud, never silent.
+    if (this.state === 'recovery-pending') {
+      this.view.setError(
+        '待恢复：登录密码已变更，PAM 直通无法派生密钥。请输入当前主密码手动解锁；' +
+          '若主密码也已遗忘，按恢复合同（明文导出）重建。',
+      );
+    }
+    if (this.state !== 'unlocked' && this.state !== 'locked' && this.state !== 'recovery-pending')
+      return;
     const list = await this.client.list();
     if (list.result !== 'list') return;
     this.all = list.bookmarks;

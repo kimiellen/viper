@@ -49,6 +49,33 @@ describe('unreachable core (background/native host down)', () => {
   });
 });
 
+describe('待恢复态 banner (DESIGN.md §7.2)', () => {
+  it('renders the locked gate with a loud banner; metadata stays browsable', async () => {
+    const core = new MockCore({ paired: true, vault: { password: 'pw' } });
+    core.setUnlockMode('login');
+    const client = new ViperClient(core.channel());
+    await client.unlock('pw');
+    await client.putSecret('work email', 'api-key', 's3cr3t');
+    await client.lock();
+    // The PAM pass-through path delivers a changed login password.
+    core.simulateSessionUnlock('changed-login-pw');
+
+    const { view, calls } = fakeView();
+    const model = new ManageModel(client, view);
+    await model.init();
+
+    expect(model.vaultState()).toBe('recovery-pending');
+    // The unlock form renders (locked gate); the banner is loud guidance.
+    expect(calls.filter((c) => c.method === 'setMode').at(-1)?.arg).toBe('locked');
+    const banner = calls.filter((c) => c.method === 'setError').at(-1);
+    expect(String(banner?.arg)).toContain('待恢复');
+    expect(String(banner?.arg)).toContain('恢复合同');
+    // §7.4 unchanged: metadata browsing keeps working; writes stay off.
+    expect(lastBookmarks(calls)).toHaveLength(1);
+    expect(model.writable()).toBe(false);
+  });
+});
+
 describe('matchesQuery (locked-state search, spec story 8)', () => {
   const bookmark: ListBookmark = {
     bookmark_id: 'id',

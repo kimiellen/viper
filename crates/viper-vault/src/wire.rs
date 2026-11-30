@@ -624,6 +624,12 @@ pub enum VaultState {
     /// vault.json failed to parse at startup (iron rule 1, DESIGN.md §6.3):
     /// read-only error state, nothing is ever written over the bad file.
     Corrupt,
+    /// 待恢复态 (DESIGN.md §7.2, GLOSSARY): a PAM pass-through unlock in
+    /// `login` mode failed to derive the key (the login password changed).
+    /// Pure in-memory state (a core restart falls back to `Locked`);
+    /// behaves like `Locked` (metadata readable, fetches queue) until a
+    /// manual unlock with the current master password recovers it.
+    RecoveryPending,
 }
 
 /// The configured unlock mode (DESIGN.md §7, GLOSSARY 解锁模式), carried
@@ -690,6 +696,12 @@ pub enum ErrorCode {
     /// user's decision. Only surfaced by single-attempt paths; the daemon
     /// holds the connection instead (§7.4 queueing).
     ApprovalPending,
+    /// 待恢复态 (DESIGN.md §7.2): surfaced by PAM-path unlock failures
+    /// (login mode, the password no longer derives the key) and by
+    /// single-attempt paths that would otherwise report `locked` while in
+    /// this state. Recovery: manual unlock with the current master
+    /// password, or the recovery contract (ADR-0001).
+    RecoveryPending,
 }
 
 impl ErrorCode {
@@ -713,6 +725,7 @@ impl ErrorCode {
             ErrorCode::Denied => "denied",
             ErrorCode::WaitTimeout => "wait-timeout",
             ErrorCode::ApprovalPending => "approval-pending",
+            ErrorCode::RecoveryPending => "recovery-pending",
         }
     }
 }
@@ -1197,6 +1210,23 @@ mod tests {
                 unlock_mode: UnlockMode::Manual
             }
         );
+    }
+
+    #[test]
+    fn recovery_pending_has_stable_wire_tokens() {
+        let json = serde_json::to_value(Response::Status {
+            state: VaultState::RecoveryPending,
+            unlock_mode: UnlockMode::Login,
+        })
+        .unwrap();
+        assert_eq!(json["state"], "recovery-pending");
+        assert_eq!(ErrorCode::RecoveryPending.as_str(), "recovery-pending");
+        let json = serde_json::to_value(Response::Error {
+            code: ErrorCode::RecoveryPending,
+            message: "m".into(),
+        })
+        .unwrap();
+        assert_eq!(json["code"], "recovery-pending");
     }
 
     #[test]

@@ -35,6 +35,11 @@ pub enum Capability {
     Full,
     /// `get` by 条目引用 only; no list/enumeration, no management.
     GetExposed,
+    /// `status` + `unlock` only — the PAM pass-through channel
+    /// (DESIGN.md §7.2, bound to the `pam.identity` fingerprint). No
+    /// secret reads at all: the PAM module only ever delivers the
+    /// captured login password.
+    SessionUnlock,
 }
 
 /// Pairing state of a registered client.
@@ -210,7 +215,19 @@ struct ClientsFile {
 /// never run (or the file is unreadable — it then simply cannot approve
 /// as `full`).
 pub fn shim_fingerprint(dir: &Path) -> Option<String> {
-    let path = dir.join("shim.identity");
+    identity_fingerprint(dir, "shim.identity")
+}
+
+/// The fingerprint of the PAM channel's dedicated identity, read from the
+/// `pam.identity` key file in the data directory (DESIGN.md §7.2). Same
+/// lazy-read semantics as [`shim_fingerprint`]: `None` until the deploy
+/// script generates the identity.
+pub fn pam_fingerprint(dir: &Path) -> Option<String> {
+    identity_fingerprint(dir, "pam.identity")
+}
+
+fn identity_fingerprint(dir: &Path, file: &str) -> Option<String> {
+    let path = dir.join(file);
     let bytes = std::fs::read(&path).ok()?;
     let raw: [u8; 32] = bytes.try_into().ok()?;
     let identity = Identity::from_raw(raw);

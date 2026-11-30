@@ -88,6 +88,54 @@ describe('ViperClient contract', () => {
     });
   });
 
+  it('待恢复态 (DESIGN.md §7.2): PAM unlock failure enters it; manual unlock recovers', async () => {
+    const core = new MockCore({ paired: true, vault: { password: 'pw' } });
+    core.setUnlockMode('login');
+    const client = new ViperClient(core.channel());
+    await client.unlock('pw');
+    const put = await client.putSecret('work email', 'api-key', 's3cr3t');
+    expect(put.result).toBe('put-secret');
+    const reference = (put as { reference: string }).reference;
+    await client.lock();
+
+    // The PAM pass-through path delivers a changed login password → 待恢复态.
+    expect(core.simulateSessionUnlock('changed-login-pw')).toEqual({
+      result: 'error',
+      code: 'recovery-pending',
+      message: expect.any(String),
+    });
+    expect(await client.status()).toEqual({
+      result: 'status',
+      state: 'recovery-pending',
+      unlock_mode: 'login',
+    });
+    // §7.4 unchanged: metadata readable; fetches surface the loud code.
+    expect((await client.list()).result).toBe('list');
+    expect(await client.get(reference)).toEqual({
+      result: 'error',
+      code: 'recovery-pending',
+      message: expect.any(String),
+    });
+    // A manual wrong password stays an ordinary error (no state change).
+    expect(await client.unlock('nope')).toEqual({
+      result: 'error',
+      code: 'wrong-password',
+      message: expect.any(String),
+    });
+    expect(await client.status()).toEqual({
+      result: 'status',
+      state: 'recovery-pending',
+      unlock_mode: 'login',
+    });
+    // Manual unlock with the current master password recovers.
+    expect(await client.unlock('pw')).toEqual({ result: 'ok' });
+    expect(await client.get(reference)).toEqual({
+      result: 'secret',
+      reference,
+      content: 's3cr3t',
+    });
+  });
+
   it('duplicate record names and double create are rejected clearly', async () => {
     const core = new MockCore({ paired: true });
     const client = new ViperClient(core.channel());

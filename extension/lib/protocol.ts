@@ -19,7 +19,11 @@ export type VaultState =
   /** Vault unlocked; key material lives in core memory only. */
   | 'unlocked'
   /** vault.json failed to parse; read-only error state (iron rule 1). */
-  | 'corrupt';
+  | 'corrupt'
+  /** 待恢复态 (DESIGN.md §7.2): a PAM unlock in login mode failed to
+   *  derive the key (the login password changed). In-memory only;
+   *  behaves like locked until a manual unlock recovers it. */
+  | 'recovery-pending';
 
 /** The configured unlock mode (DESIGN.md §7, GLOSSARY 解锁模式; UnlockMode
  *  in wire.rs), carried by `status`. Additive v1.1 field. */
@@ -49,7 +53,10 @@ export type ErrorCode =
   /** `get --wait N` expired while still queued (locked / prompt pending). */
   | 'wait-timeout'
   /** Non-blocking view of a queued 🔔 fetch (the daemon holds the line). */
-  | 'approval-pending';
+  | 'approval-pending'
+  /** 待恢复态 (DESIGN.md §7.2): the login password no longer derives the
+   *  key; recover via manual unlock or the recovery contract (ADR-0001). */
+  | 'recovery-pending';
 
 /** Client → core requests (encrypted inside channel packets). */
 export type Request =
