@@ -417,7 +417,14 @@ pub enum Response {
     /// Request succeeded with no payload (create/unlock/lock).
     Ok,
     /// Current daemon state.
-    Status { state: VaultState },
+    Status {
+        state: VaultState,
+        /// The configured unlock mode (DESIGN.md §7, GLOSSARY 解锁模式).
+        /// Additive v1.1 field: absent from an older core's response, the
+        /// client defaults to `manual` (the only pre-v1.1 mode).
+        #[serde(default)]
+        unlock_mode: UnlockMode,
+    },
     /// `put-secret` succeeded; the record's 条目引用.
     PutSecret { reference: String },
     /// `get` succeeded; the decrypted content.
@@ -617,6 +624,21 @@ pub enum VaultState {
     /// vault.json failed to parse at startup (iron rule 1, DESIGN.md §6.3):
     /// read-only error state, nothing is ever written over the bad file.
     Corrupt,
+}
+
+/// The configured unlock mode (DESIGN.md §7, GLOSSARY 解锁模式), carried
+/// by [`Response::Status`] so clients can adapt — e.g. the extension only
+/// wires the `chrome.idle` interim lock in `manual` mode (v1.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnlockMode {
+    /// The extension prompts for the master password (default; the only
+    /// way a vault is created).
+    #[default]
+    Manual,
+    /// Follow the desktop session: PAM pass-through unlock, system
+    /// screen-lock signals lock (v1.1: Linux §7.2, macOS §7.3).
+    Login,
 }
 
 /// Stable machine-readable rejection codes.
@@ -1149,6 +1171,32 @@ mod tests {
         assert_eq!(json["result"], "tag-created");
         let json = serde_json::to_value(Response::LinkedInfoCreated { id: "l".into() }).unwrap();
         assert_eq!(json["result"], "linked-info-created");
+    }
+
+    #[test]
+    fn status_carries_the_unlock_mode() {
+        let json = serde_json::to_value(Response::Status {
+            state: VaultState::Locked,
+            unlock_mode: UnlockMode::Login,
+        })
+        .unwrap();
+        assert_eq!(json["result"], "status");
+        assert_eq!(json["state"], "locked");
+        assert_eq!(json["unlock_mode"], "login");
+        // Additive field: an older core's status (no unlock_mode) still
+        // parses, defaulting to the pre-v1.1 `manual`.
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "result": "status",
+            "state": "unlocked"
+        }))
+        .unwrap();
+        assert_eq!(
+            response,
+            Response::Status {
+                state: VaultState::Unlocked,
+                unlock_mode: UnlockMode::Manual
+            }
+        );
     }
 
     #[test]

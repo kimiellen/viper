@@ -21,6 +21,14 @@ export type VaultState =
   /** vault.json failed to parse; read-only error state (iron rule 1). */
   | 'corrupt';
 
+/** The configured unlock mode (DESIGN.md §7, GLOSSARY 解锁模式; UnlockMode
+ *  in wire.rs), carried by `status`. Additive v1.1 field. */
+export type UnlockMode =
+  /** The extension prompts for the master password (default). */
+  | 'manual'
+  /** Follow the desktop session: PAM unlock, screen-lock signals lock. */
+  | 'login';
+
 /** Stable machine-readable rejection codes (ErrorCode in wire.rs). */
 export type ErrorCode =
   | 'locked'
@@ -323,7 +331,7 @@ export interface ClientInfo {
 /** Core → client responses (encrypted). */
 export type Response =
   | { result: 'ok' }
-  | { result: 'status'; state: VaultState }
+  | { result: 'status'; state: VaultState; unlock_mode: UnlockMode }
   | { result: 'put-secret'; reference: string }
   | { result: 'secret'; reference: string; content: string }
   | { result: 'list'; bookmarks: ListBookmark[] }

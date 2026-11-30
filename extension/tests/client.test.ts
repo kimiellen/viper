@@ -25,31 +25,31 @@ describe('ViperClient contract', () => {
     // Out-of-band approval (deploy-time `pairing approve`); the shim's
     // dedicated identity is the full client (ADR-0003).
     await core.approveShimOutOfBand();
-    expect(await client.status()).toEqual({ result: 'status', state: 'no-vault' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'no-vault', unlock_mode: 'manual' });
 
     // First run: no vault → create the master password; starts unlocked.
     expect(await client.create('correct horse')).toEqual({ result: 'ok' });
-    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked', unlock_mode: 'manual' });
   });
 
   it('unlock/lock roundtrip with wrong-password rejection', async () => {
     const core = new MockCore({ paired: true, vault: { password: 'pw' } });
     const client = new ViperClient(core.channel());
 
-    expect(await client.status()).toEqual({ result: 'status', state: 'locked' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'locked', unlock_mode: 'manual' });
 
     expect(await client.unlock('nope')).toEqual({
       result: 'error',
       code: 'wrong-password',
       message: expect.any(String),
     });
-    expect(await client.status()).toEqual({ result: 'status', state: 'locked' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'locked', unlock_mode: 'manual' });
 
     expect(await client.unlock('pw')).toEqual({ result: 'ok' });
-    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked', unlock_mode: 'manual' });
 
     expect(await client.lock()).toEqual({ result: 'ok' });
-    expect(await client.status()).toEqual({ result: 'status', state: 'locked' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'locked', unlock_mode: 'manual' });
   });
 
   it('locked state keeps metadata readable but rejects secret fetches', async () => {

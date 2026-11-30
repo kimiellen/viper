@@ -29,7 +29,7 @@ describe('idle lock', () => {
 
     fire('locked');
     await vi.waitFor(async () => {
-      expect(await client.status()).toEqual({ result: 'status', state: 'locked' });
+      expect(await client.status()).toEqual({ result: 'status', state: 'locked', unlock_mode: 'manual' });
     });
   });
 
@@ -43,7 +43,7 @@ describe('idle lock', () => {
 
     fire('idle');
     fire('active');
-    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked', unlock_mode: 'manual' });
   });
 
   it('idle-lock while already locked is harmless', async () => {
@@ -56,6 +56,6 @@ describe('idle lock', () => {
     wireIdleLock(idle, controller);
     fire('locked');
     await controller.whenIdle();
-    expect(await client.status()).toEqual({ result: 'status', state: 'locked' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'locked', unlock_mode: 'manual' });
   });
 });

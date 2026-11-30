@@ -6,6 +6,7 @@ import type {
   Request,
   Response,
   SocketExposure,
+  UnlockMode,
   VaultState,
 } from './protocol';
 import type { MessageChannel } from './client';
@@ -123,6 +124,8 @@ export class MockCore {
   private autoArchiveDays = 0;
   /** Rolling audit log, oldest first (read-audit serves newest first). */
   private auditLog: Array<{ time: number; client: string; reference: string; result: string }> = [];
+  /** The configured unlock mode (DESIGN.md §7); test hook `setUnlockMode`. */
+  private unlockMode: UnlockMode = 'manual';
   /** Every request received, in order (tests assert button → message). */
   readonly requests: Request[] = [];
 
@@ -167,6 +170,11 @@ export class MockCore {
   /** Test hook: advance the mock clock (token TTL expiry, spec story 23). */
   advanceTime(ms: number): void {
     this.now += ms;
+  }
+
+  /** Test hook: the unlock mode `status` reports (DESIGN.md §7). */
+  setUnlockMode(mode: UnlockMode): void {
+    this.unlockMode = mode;
   }
 
   /** Test hook: set the git state the mock reports (repo, remote, dirty
@@ -394,7 +402,7 @@ export class MockCore {
         return { result: 'ok' };
       }
       case 'status':
-        return { result: 'status', state: this.state };
+        return { result: 'status', state: this.state, unlock_mode: this.unlockMode };
       case 'create':
         if (this.state !== 'no-vault') {
           return { result: 'error', code: 'vault-exists', message: 'vault already exists' };

@@ -12,7 +12,7 @@ use viper_vault::model::{
 use viper_vault::plaintext::PlaintextExport;
 use viper_vault::wire::{
     AccountCredentials, EntryRef, ErrorCode, ListBookmark, ListRecord, LinkedInfoInput,
-    PromptInfo, RecordInput, RecordTemplate, Request, Response, TagInput, VaultState,
+    PromptInfo, RecordInput, RecordTemplate, Request, Response, TagInput, UnlockMode, VaultState,
 };
 use zeroize::Zeroizing;
 
@@ -161,14 +161,24 @@ pub struct Core {
     /// daemon overrides it from `VIPER_TOKEN_TTL_MS` (test-only knob, same
     /// accepted boundary as `VIPER_KDF_PROFILE`).
     token_ttl_ms: u64,
+    /// The configured unlock mode (DESIGN.md §7, GLOSSARY 解锁模式),
+    /// loaded once at boot from `unlock.mode` and reported in `status`.
+    unlock_mode: UnlockMode,
 }
 
 impl Core {
     /// Boot the core over an opened store: load the vault if present
     /// (locked — no key yet); a parse failure enters the read-only error
     /// state (iron rule 1). Also loads the per-device security records
-    /// (`clients.json`, `audit.log`) from the data directory.
+    /// (`clients.json`, `audit.log`) from the data directory. The unlock
+    /// mode defaults to `manual` (the only pre-v1.1 mode); the daemon
+    /// boots with [`Self::boot_with_mode`] using the configured value.
     pub fn boot(store: VaultStore, kdf_for_create: KdfParams) -> Self {
+        Self::boot_with_mode(store, kdf_for_create, UnlockMode::Manual)
+    }
+
+    /// As [`Self::boot`], with an explicit unlock mode (DESIGN.md §7).
+    pub fn boot_with_mode(store: VaultStore, kdf_for_create: KdfParams, unlock_mode: UnlockMode) -> Self {
         let runtime = if store.exists() {
             match store.load() {
                 Ok(vault) => Runtime::Locked(vault),
@@ -215,6 +225,7 @@ impl Core {
             tokens: std::collections::HashMap::new(),
             prompts: Vec::new(),
             token_ttl_ms: DEFAULT_TOKEN_TTL_MS,
+            unlock_mode,
         }
     }
 
@@ -343,6 +354,7 @@ impl Core {
         match request {
             Request::Status => Response::Status {
                 state: self.state(),
+                unlock_mode: self.unlock_mode,
             },
             Request::Create { master_password } => self.create(master_password),
             Request::Unlock { master_password } => self.unlock(master_password),
@@ -2499,7 +2511,8 @@ mod tests {
         assert_eq!(
             core.handle(&Request::Status, &fp),
             Response::Status {
-                state: VaultState::NoVault
+                state: VaultState::NoVault,
+                unlock_mode: UnlockMode::Manual
             }
         );
 
@@ -2566,6 +2579,30 @@ mod tests {
             get(&mut core, &fp, &reference),
             Response::Secret { .. }
         ));
+    }
+
+    #[test]
+    fn status_reports_the_configured_unlock_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let fp = shim.fingerprint();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let mut core = Core::boot_with_mode(store, KdfParams::for_testing(), UnlockMode::Login);
+        core.register_client(&fp, "test shim");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: fp.clone(),
+            },
+            &fp,
+        );
+        assert_eq!(
+            core.handle(&Request::Status, &fp),
+            Response::Status {
+                state: VaultState::NoVault,
+                unlock_mode: UnlockMode::Login
+            }
+        );
     }
 
     #[test]

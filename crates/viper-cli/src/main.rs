@@ -153,8 +153,8 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                 .map_err(|e| Failure::runtime(format!("cannot write the secret to stdout: {e}")))?;
             Ok(())
         }
-        Response::Status { state } => {
-            println!("{state:?}");
+        Response::Status { state, unlock_mode } => {
+            println!("{state:?}\t{unlock_mode:?}");
             Ok(())
         }
         Response::PutSecret { reference } | Response::RecordCreated { reference } => {

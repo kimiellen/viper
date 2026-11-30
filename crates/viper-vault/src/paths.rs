@@ -3,7 +3,7 @@
 //! | Content | Path |
 //! |---|---|
 //! | Data   | `$XDG_DATA_HOME/viper/` (default `~/.local/share/viper/`): vault.json, .bak, audit.log, clients.json |
-//! | Config | `$XDG_CONFIG_HOME/viper/` (default `~/.config/viper/`) |
+//! | Config | `$XDG_CONFIG_HOME/viper/` (default `~/.config/viper/`): unlock.mode (DESIGN.md §7) |
 //! | Runtime | `$XDG_RUNTIME_DIR/viper/` (0700; macOS fallback `~/.local/run/viper/`): socket, pid/lock |
 
 use std::path::PathBuf;
@@ -27,6 +27,12 @@ pub fn runtime_dir() -> PathBuf {
 /// The core's unix socket (`$XDG_RUNTIME_DIR/viper/core.sock`).
 pub fn socket_path() -> PathBuf {
     runtime_dir().join("core.sock")
+}
+
+/// The unlock-mode config file (`$XDG_CONFIG_HOME/viper/unlock.mode`):
+/// exactly one token, `manual` or `login` (DESIGN.md §7).
+pub fn unlock_mode_path() -> PathBuf {
+    config_dir().join("unlock.mode")
 }
 
 /// The viper-cli long-term identity private key (0600), kept in the data
@@ -89,5 +95,6 @@ mod tests {
     fn socket_lives_in_runtime_dir() {
         assert!(socket_path().ends_with("viper/core.sock"));
         assert!(cli_identity_path().ends_with("viper/cli.identity"));
+        assert!(unlock_mode_path().ends_with("viper/unlock.mode"));
     }
 }

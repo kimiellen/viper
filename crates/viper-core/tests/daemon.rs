@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use viper_vault::channel::{self, Identity};
-use viper_vault::wire::{ErrorCode, Request, Response, VaultState};
+use viper_vault::wire::{ErrorCode, Request, Response, UnlockMode, VaultState};
 
 struct CoreHandle {
     child: Child,
@@ -146,7 +146,8 @@ fn full_lifecycle_over_the_wire() {
     assert_eq!(
         core.call(&alice, &Request::Status),
         Response::Status {
-            state: VaultState::NoVault
+            state: VaultState::NoVault,
+            unlock_mode: UnlockMode::Manual
         }
     );
     assert!(matches!(
@@ -170,7 +171,8 @@ fn full_lifecycle_over_the_wire() {
     assert_eq!(
         core.call(&alice, &Request::Status),
         Response::Status {
-            state: VaultState::Unlocked
+            state: VaultState::Unlocked,
+            unlock_mode: UnlockMode::Manual
         }
     );
 
@@ -313,7 +315,8 @@ fn failed_write_is_retried_by_the_daemon_until_the_disk_recovers() {
     assert_eq!(
         core.call(&alice, &Request::Status),
         Response::Status {
-            state: VaultState::Unlocked
+            state: VaultState::Unlocked,
+            unlock_mode: UnlockMode::Manual
         }
     );
     assert_eq!(std::fs::read(&vault_json).unwrap(), bytes_before);
@@ -356,7 +359,8 @@ fn corrupt_vault_at_startup_is_read_only_error_state() {
     assert_eq!(
         core.call(&alice, &Request::Status),
         Response::Status {
-            state: VaultState::Corrupt
+            state: VaultState::Corrupt,
+            unlock_mode: UnlockMode::Manual
         }
     );
     // Iron rule 1: writes are refused and the bad file is never overwritten.
@@ -440,7 +444,8 @@ fn vault_survives_core_restart() {
     assert_eq!(
         call(&Request::Status),
         Response::Status {
-            state: VaultState::Locked
+            state: VaultState::Locked,
+            unlock_mode: UnlockMode::Manual
         }
     );
     // The vault boots locked: a bounded get queues and times out
@@ -470,4 +475,23 @@ fn vault_survives_core_restart() {
     ));
     child.kill().ok();
     child.wait().ok();
+}
+
+#[test]
+fn unlock_mode_config_is_reported_in_status() {
+    // DESIGN.md §7: the core boots with the unlock mode from
+    // $XDG_CONFIG_HOME/viper/unlock.mode and reports it in `status`.
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config/viper");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("unlock.mode"), "login\n").unwrap();
+    let core = CoreHandle::spawn_in(tmp);
+    let alice = core.approved_shim();
+    assert_eq!(
+        core.call(&alice, &Request::Status),
+        Response::Status {
+            state: VaultState::NoVault,
+            unlock_mode: UnlockMode::Login
+        }
+    );
 }

@@ -25,7 +25,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::Value;
 use tempfile::TempDir;
 use viper_vault::channel::{self, Identity};
-use viper_vault::wire::{ErrorCode, Request, Response, VaultState};
+use viper_vault::wire::{ErrorCode, Request, Response, UnlockMode, VaultState};
 
 /// The shim child's pipes combined into one `Read + Write` stream, so the
 /// channel helpers run over it exactly as the extension's transport does.
@@ -246,7 +246,8 @@ fn shim_forwards_full_extension_session_verbatim() {
     assert_eq!(
         call(pipe, &mut session, &Request::Status),
         Response::Status {
-            state: VaultState::NoVault
+            state: VaultState::NoVault,
+            unlock_mode: UnlockMode::Manual
         }
     );
 

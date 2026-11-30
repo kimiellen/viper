@@ -15,7 +15,7 @@ use viper_vault::channel::Identity;
 use viper_vault::model::{BookmarkStatus, ExposureMode, MatchRule, SocketExposure, UrlRule};
 use viper_vault::wire::{
     ErrorCode, LinkedInfoInput, RecordInput, RecordTemplate, Request, Response, TagInput,
-    VaultState,
+    UnlockMode, VaultState,
 };
 
 struct CoreHandle {
@@ -527,7 +527,8 @@ fn locked_vault_lists_metadata_and_rejects_writes_over_the_wire() {
     assert_eq!(
         core.call(&alice, &Request::Status),
         Response::Status {
-            state: VaultState::Locked
+            state: VaultState::Locked,
+            unlock_mode: UnlockMode::Manual
         }
     );
 

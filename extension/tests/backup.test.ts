@@ -168,7 +168,7 @@ describe('BackupModel over MockCore', () => {
     const destroyed = await model.destroyVault();
     expect(destroyed).toBe(true);
     const status = await client.status();
-    expect(status).toEqual({ result: 'status', state: 'no-vault' });
+    expect(status).toEqual({ result: 'status', state: 'no-vault', unlock_mode: 'manual' });
 
     // Step 2: new master password (the popup's first-run prompt).
     expect(await client.create('new-pw')).toEqual({ result: 'ok' });

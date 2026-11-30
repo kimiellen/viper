@@ -173,7 +173,10 @@ fn export_import_destroy_roundtrip_reencrypts_everything() {
     let status = core.handle(&Request::Status, &fp);
     assert!(matches!(
         status,
-        Response::Status { state: viper_vault::wire::VaultState::NoVault }
+        Response::Status {
+            state: viper_vault::wire::VaultState::NoVault,
+            ..
+        }
     ));
 
     // New master password (step 2), import the plaintext export (step 3).
@@ -322,7 +325,10 @@ fn destroy_recovers_from_the_corrupt_state() {
     let status = core.handle(&Request::Status, &fp);
     assert!(matches!(
         status,
-        Response::Status { state: viper_vault::wire::VaultState::Corrupt }
+        Response::Status {
+            state: viper_vault::wire::VaultState::Corrupt,
+            ..
+        }
     ));
     // …and an explicit destroy is the manual recovery: the stall clears
     // and a fresh vault can be created (recovery contract entry point).

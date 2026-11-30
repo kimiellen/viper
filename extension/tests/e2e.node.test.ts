@@ -116,9 +116,9 @@ describe.skipIf(!HAVE_BINARIES)('e2e: TS client ↔ real shim ↔ real core', ()
     expect(approve.status).toBe(0);
 
     // First run → create master password → unlocked.
-    expect(await client.status()).toEqual({ result: 'status', state: 'no-vault' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'no-vault', unlock_mode: 'manual' });
     expect(await client.create('pw')).toEqual({ result: 'ok' });
-    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked' });
+    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked', unlock_mode: 'manual' });
 
     const put = await client.putSecret('work email', 'api-key', 's3cr3t-value');
     expect(put.result).toBe('put-secret');

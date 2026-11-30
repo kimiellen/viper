@@ -1,5 +1,5 @@
 import type { ViperClient } from './client';
-import type { Request, Response, VaultState } from './protocol';
+import type { Request, Response, UnlockMode, VaultState } from './protocol';
 
 /** The slice of `chrome.idle` the background wires up (injectable for tests). */
 export interface IdleLike {
@@ -17,6 +17,10 @@ export interface IdleLike {
  */
 export class SessionController {
   private lastState: VaultState | 'pairing-pending' | 'unreachable' = 'unreachable';
+  /** Last unlock mode reported by the core (DESIGN.md §7); the core's
+   *  pre-v1.1 responses lack the field, so `manual` is the safe default.
+   *  Drives the `chrome.idle` interim-lock gating (manual only). */
+  private lastMode: UnlockMode = 'manual';
   private queue: Promise<unknown> = Promise.resolve();
   private listeners = new Set<(state: VaultState | 'pairing-pending' | 'unreachable') => void>();
 
@@ -25,6 +29,13 @@ export class SessionController {
   /** Latest known state (for the popup's first paint). */
   state(): VaultState | 'pairing-pending' | 'unreachable' {
     return this.lastState;
+  }
+
+  /** Latest known unlock mode (DESIGN.md §7): `manual` wires the
+   *  `chrome.idle` interim lock, `login` leaves locking to the system
+   *  signals (v1.1, §7.2/§7.3). */
+  unlockMode(): UnlockMode {
+    return this.lastMode;
   }
 
   /** Subscribe to state changes (popup rendering, badge text). */
@@ -41,11 +52,20 @@ export class SessionController {
   }
 
   private publish(response: Response): void {
-    if (response.result === 'status') this.lastState = response.state;
-    else if (response.result === 'error' && response.code === 'pending') {
+    if (response.result === 'status') {
+      this.lastState = response.state;
+      this.lastMode = response.unlock_mode;
+    } else if (response.result === 'error' && response.code === 'pending') {
       this.lastState = 'pairing-pending';
     }
     for (const listener of this.listeners) listener(this.lastState);
+  }
+
+  /** Synthetic status for successful lifecycle ops (create/unlock/lock/
+   *  destroy): the core's `ok` carries no state, so the controller
+   *  publishes the known result itself — with the CURRENT mode. */
+  private publishState(state: VaultState): void {
+    this.publish({ result: 'status', state, unlock_mode: this.lastMode });
   }
 
   async refresh(): Promise<Response> {
@@ -56,14 +76,14 @@ export class SessionController {
 
   async create(masterPassword: string): Promise<Response> {
     const response = await this.run(() => this.client.create(masterPassword));
-    if (response.result === 'ok') this.publish({ result: 'status', state: 'unlocked' });
+    if (response.result === 'ok') this.publishState('unlocked');
     else this.publish(response);
     return response;
   }
 
   async unlock(masterPassword: string): Promise<Response> {
     const response = await this.run(() => this.client.unlock(masterPassword));
-    if (response.result === 'ok') this.publish({ result: 'status', state: 'unlocked' });
+    if (response.result === 'ok') this.publishState('unlocked');
     else this.publish(response);
     return response;
   }
@@ -71,7 +91,7 @@ export class SessionController {
   /** Manual lock (button) or system lock (chrome.idle 'locked'). */
   async lock(): Promise<Response> {
     const response = await this.run(() => this.client.lock());
-    if (response.result === 'ok') this.publish({ result: 'status', state: 'locked' });
+    if (response.result === 'ok') this.publishState('locked');
     else this.publish(response);
     return response;
   }
@@ -133,7 +153,7 @@ export class SessionController {
    *  offers the create-master-password prompt (step 2). */
   async destroyVault(): Promise<Response> {
     const response = await this.run(() => this.client.destroyVault());
-    if (response.result === 'ok') this.publish({ result: 'status', state: 'no-vault' });
+    if (response.result === 'ok') this.publishState('no-vault');
     else this.publish(response);
     return response;
   }

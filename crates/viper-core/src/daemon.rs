@@ -70,7 +70,12 @@ impl Shared {
 /// Run the daemon until the process is killed. Returns only on startup
 /// failure.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    run_with_paths(paths::data_dir(), paths::runtime_dir(), create_kdf_params())
+    run_with_paths(
+        paths::data_dir(),
+        paths::runtime_dir(),
+        create_kdf_params(),
+        crate::mode::load_unlock_mode(),
+    )
 }
 
 fn create_kdf_params() -> KdfParams {
@@ -81,11 +86,12 @@ fn create_kdf_params() -> KdfParams {
     }
 }
 
-/// As [`run`], with explicit directories (tests).
+/// As [`run`], with explicit directories and unlock mode (tests).
 pub fn run_with_paths(
     data_dir: PathBuf,
     runtime_dir: PathBuf,
     kdf_for_create: KdfParams,
+    unlock_mode: viper_vault::wire::UnlockMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(&runtime_dir)?;
@@ -94,7 +100,7 @@ pub fn run_with_paths(
     // The flock is acquired before the socket is bound: a second core
     // instance fails here before it can answer any client (DESIGN.md §6.2).
     let store = VaultStore::open(&data_dir)?;
-    let mut booted = Core::boot(store, kdf_for_create);
+    let mut booted = Core::boot_with_mode(store, kdf_for_create, unlock_mode);
     // Test-only token TTL knob (same accepted boundary as KDF_PROFILE_ENV).
     if let Ok(ms) = std::env::var(TOKEN_TTL_ENV) {
         if let Ok(ms) = ms.parse::<u64>() {
