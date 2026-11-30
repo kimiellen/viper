@@ -44,7 +44,7 @@ import {
   countTagReferences,
 } from '../../lib/settings-model';
 import { applyStaticLang } from '../../lib/ui/i18n';
-import { groupsKey, resolveEscape, type WuiKeyState } from '../../lib/wui-keys';
+import { groupsKey, resolveEscape, slashFocusesSearch, type WuiKeyState } from '../../lib/wui-keys';
 import { WuiRouter, type WuiView } from '../../lib/wui-router';
 import {
   applyTheme,
@@ -2156,6 +2156,11 @@ function applyView(view: WuiView): void {
   else queueMicrotask(() => void gpEnterView());
 }
 
+/** 把焦点还给书签搜索栏（groups 视图保持 chips 层焦点，不抢） */
+function refocusSearch(): void {
+  if (router.view === 'bookmarks') ($('#search') as HTMLInputElement).focus();
+}
+
 const router = new WuiRouter({ initialHash: location.hash, onView: applyView });
 window.addEventListener('hashchange', () => router.navigate(location.hash));
 
@@ -3147,6 +3152,17 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (editing !== false) return; // 编辑态不劫持任何键
+  // '/' 聚焦搜索栏（判定见 lib/wui-keys.ts）：焦点已在输入控件时是普通字符
+  const ae = document.activeElement;
+  const inTextField =
+    ae instanceof HTMLInputElement ||
+    ae instanceof HTMLTextAreaElement ||
+    (ae instanceof HTMLElement && ae.isContentEditable);
+  if (slashFocusesSearch(e, inTextField)) {
+    e.preventDefault();
+    ($('#search') as HTMLInputElement).focus();
+    return;
+  }
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     moveSelection(e.key === 'ArrowDown' ? 1 : -1);
     e.preventDefault();
@@ -3234,6 +3250,7 @@ async function gateSubmit(): Promise<void> {
   await new Promise((r) => setTimeout(r, 1800));
   overlay.hidden = true;
   overlay.dataset.state = 'idle';
+  refocusSearch(); // 解锁动画结束，光标落在搜索栏
   await model.init();
 }
 
@@ -3330,6 +3347,7 @@ overlay.addEventListener('keydown', (e) => {
 $('#ov-dismiss').addEventListener('click', () => {
   // §7.4：锁定态只读浏览（元数据可搜索），门控让开但写操作仍禁用
   overlay.hidden = true;
+  refocusSearch(); // 只读浏览同样以搜索栏为入口
 });
 $('#ov-scheme-seg').addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLElement>('.seg-btn');
@@ -3366,6 +3384,8 @@ function handleMode(mode: ManageMode): void {
       // unlocked vaults skip the unlock gate entirely).
       clearLoadingWatchdog();
       gateMode = 'closed';
+      // 门控真收起才把焦点还给搜索栏；编辑流程里的 model.init() 不抢焦点
+      if (!overlay.hidden) refocusSearch();
       overlay.hidden = true;
       break;
     case 'error':

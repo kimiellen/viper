@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { groupsKey, resolveEscape, type WuiKeyState } from '../lib/wui-keys';
+import { groupsKey, resolveEscape, slashFocusesSearch, type WuiKeyState } from '../lib/wui-keys';
 
 /**
  * wui 键盘分层契约（vipper entrypoints/wui/main.ts:2137-2434 移植）：
@@ -47,6 +47,27 @@ describe('resolveEscape（Esc 分层，内层优先）', () => {
 
   it('内层优先于外层：编辑态优先于关窗口', () => {
     expect(resolveEscape({ ...base, editing: true, groupsFormOpen: true })).toBe('exit-edit');
+  });
+});
+
+describe('slashFocusesSearch（书签视图 / 聚焦搜索栏）', () => {
+  it('焦点不在输入控件 → 劫持 / 聚焦搜索栏', () => {
+    expect(slashFocusesSearch({ key: '/' }, false)).toBe(true);
+  });
+
+  it('焦点在输入控件 → / 是普通字符', () => {
+    expect(slashFocusesSearch({ key: '/' }, true)).toBe(false);
+  });
+
+  it('带 Ctrl/Cmd/Alt 修饰的 / 不劫持（留给系统/浏览器）', () => {
+    expect(slashFocusesSearch({ key: '/', ctrlKey: true }, false)).toBe(false);
+    expect(slashFocusesSearch({ key: '/', metaKey: true }, false)).toBe(false);
+    expect(slashFocusesSearch({ key: '/', altKey: true }, false)).toBe(false);
+  });
+
+  it('其他键不劫持', () => {
+    expect(slashFocusesSearch({ key: 'a' }, false)).toBe(false);
+    expect(slashFocusesSearch({ key: 'Enter' }, false)).toBe(false);
   });
 });
 

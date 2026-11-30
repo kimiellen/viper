@@ -49,6 +49,25 @@ export function resolveEscape(state: WuiKeyState): EscAction {
   return 'close-window';
 }
 
+// ---------- 书签视图键位 ----------
+
+export interface SlashKeyEvent {
+  key: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+}
+
+/**
+ * 书签视图 '/' 快捷键：焦点不在输入控件（input/textarea/contentEditable）
+ * 时劫持 '/' 聚焦搜索栏（'/' 本身不输入）；焦点已在输入控件时 '/' 是普通
+ * 字符。带 Ctrl/Cmd/Alt 修饰的 '/' 不劫持（留给浏览器/系统快捷键）。
+ */
+export function slashFocusesSearch(event: SlashKeyEvent, inTextField: boolean): boolean {
+  if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey) return false;
+  return !inTextField;
+}
+
 // ---------- groups 视图键位（Wave 2 壳：chips + 搜索框两层焦点） ----------
 
 export interface GroupsKeyEvent {
