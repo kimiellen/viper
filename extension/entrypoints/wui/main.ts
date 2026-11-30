@@ -160,6 +160,11 @@ const T = {
     zh: (n: number) => `被 ${n} 条书签引用，无法删除（先从书签移除该标签）`,
     en: (n: number) => `Referenced by ${n} bookmark(s) — remove it from them first`,
   },
+  refCount: {
+    zh: (n: number) => `${n} 条引用`,
+    en: (n: number) => `${n} reference(s)`,
+  },
+  gotIt: { zh: '知道了', en: 'Got it' },
   delLinkTitle: { zh: (name: string) => `删除关联信息「${name}」？`, en: (name: string) => `Delete linked info “${name}”?` },
   delLinkBody: {
     zh: () => '该关联信息未被任何书签引用，删除后不可恢复。',
@@ -695,31 +700,14 @@ function colorOption(c: string, selected: boolean): HTMLOptionElement {
   return opt;
 }
 
-/** Catppuccin 14 色选色器：一排可点色块（选中加描边）。
- *  原生 <select> 无法显示色块（option 子节点不渲染），故设置页用此控件。 */
-function colorPicker(initial: string, id?: string): { wrap: HTMLDivElement; value: () => string } {
-  let picked = (TAG_COLORS as readonly string[]).includes(initial) ? initial : 'mauve';
-  const wrap = el('div', 'palette');
+/** Catppuccin 14 色下拉单选（.select + 前置色块 option，
+ *  与书签编辑表单的新建标签行同构）；接口与 colorPicker 对齐。 */
+function colorSelect(initial: string, id?: string): { wrap: HTMLSelectElement; value: () => string } {
+  const picked = (TAG_COLORS as readonly string[]).includes(initial) ? initial : 'mauve';
+  const wrap = el('select', 'select') as HTMLSelectElement;
   if (id) wrap.id = id;
-  const btns: HTMLButtonElement[] = [];
-  const sync = (): void => {
-    for (const b of btns) b.classList.toggle('active', b.dataset.color === picked);
-  };
-  for (const c of TAG_COLORS) {
-    const b = el('button', 'swatch swatch-btn') as HTMLButtonElement;
-    b.type = 'button';
-    b.dataset.color = c;
-    b.title = c;
-    b.style.background = `var(--cat-${c})`;
-    b.addEventListener('click', () => {
-      picked = c;
-      sync();
-    });
-    btns.push(b);
-    wrap.append(b);
-  }
-  sync();
-  return { wrap, value: () => picked };
+  for (const c of TAG_COLORS) wrap.append(colorOption(c, c === picked));
+  return { wrap, value: () => wrap.value };
 }
 
 function renderEditForm(): void {
@@ -1566,19 +1554,21 @@ function showErr(id: string, message: string): void {
   err.hidden = false;
 }
 
-/** 标签管理（create-tag / update-tag / delete-tag；删除剥离引用） */
+/** 标签管理（create-tag / update-tag / delete-tag；删除剥离引用）。
+ *  布局：添加行（输入框 + 颜色下拉单选 + ＋）→ 分隔线 → 列表（一标签一行：
+ *  chip 靠左；引用次数、编辑、删除整体靠右）。编辑/删除确认/不可删提示
+ *  全部在本行行内切换，不弹全局确认窗。 */
 function renderSettingsTags(): void {
   const box = $('#settings-tags');
   box.innerHTML = '';
   const writable = model.writable();
 
-  // 添加行：名称 + Catppuccin 14 色选择 + ＋（core 分配 id）
-  box.append(el('div', 'sub-title', t('add')));
+  // 添加行：名称 + 颜色下拉单选 + ＋（core 分配 id）
   const addRow = el('div', 'gen-row');
   const name = el('input', 'input') as HTMLInputElement;
   name.id = 'new-tag-name';
   name.placeholder = t('newTag');
-  const color = colorPicker('mauve', 'new-tag-color');
+  const color = colorSelect('mauve', 'new-tag-color');
   const add = el('button', 'btn btn-primary btn-sm', '＋') as HTMLButtonElement;
   add.id = 'add-tag-btn';
   add.disabled = !writable;
@@ -1602,87 +1592,112 @@ function renderSettingsTags(): void {
   addRow.append(name, color.wrap, add);
   box.append(addRow, errLine('tag-err'));
 
-  box.append(el('div', 'sub-title', t('list')));
+  // 与「设置-常规」相同的内容分割线（divider-strong）
+  box.append(divider());
+
   const list = el('div', 'rlist');
   list.id = 'settings-tag-list';
   const tags = globalTags();
   if (tags.length === 0) list.append(el('div', 'none', t('empty')));
   for (const tag of tags) {
     const rowEl = el('div', 'rlist-row');
-    const main = el('span', 'rlist-main');
-    // 色点 + chip（未知颜色回退中性）
-    const dot = el('span', 'swatch');
-    if ((TAG_COLORS as readonly string[]).includes(tag.color)) {
-      dot.style.background = `var(--cat-${tag.color})`;
-    }
-    main.append(dot, tagChip(tag));
-    rowEl.append(main);
-    const actions = el('span', 'rlist-actions');
-    const edit = ghostBtn('✎', '编辑', () => {
-      // 行内编辑：名称 + 颜色 + ✓（重命名全局查重排除自身）
-      rowEl.innerHTML = '';
-      rowEl.classList.add('rlist-edit');
-      const nameIn = el('input', 'input') as HTMLInputElement;
-      nameIn.value = tag.name;
-      nameIn.style.maxWidth = '100px';
-      const colorIn = colorPicker(tag.color || 'mauve');
-      const ok = ghostBtn('✓', t('save'), () =>
-        void (async () => {
-          const newName = nameIn.value.trim();
-          if (!newName) return;
-          const res = await client.updateTag(tag.id, newName, colorIn.value());
-          if (isError(res)) {
-            showErr('tag-err', res.message);
-            return;
-          }
-          const known = knownTags.get(tag.id);
-          if (known) knownTags.set(tag.id, { id: tag.id, name: newName, color: colorIn.value() });
-          await model.init(); // 刷新书签内嵌副本 + 各区块
-        })(),
-      );
-      rowEl.append(nameIn, colorIn.wrap, ok);
-      nameIn.focus();
-      nameIn.select();
-    });
-    edit.disabled = !writable;
-    const refCount = countTagReferences(model.bookmarks(), tag.id);
-    const del = ghostBtn('✕', '删除', () => {
-      void (async () => {
-        // 被引用的标签拒绝删除（vipper assertNotReferenced 语义）：
-        // 未被引用时确认后删除。
-        const ok = await confirmDialog({
-          title: T.delTagTitle[lang](tag.name),
-          body: T.delTagBody[lang](),
-          okLabel: t('delOk'),
-        });
-        if (!ok) return;
-        const res = await client.deleteTag(tag.id);
-        if (isError(res)) {
-          showErr('tag-err', res.message);
-          return;
-        }
-        knownTags.delete(tag.id);
-        await model.init();
-      })();
-    });
-    del.disabled = !writable || refCount > 0;
-    if (refCount > 0) del.title = T.tagInUse[lang](refCount);
-    if (refCount > 0) actions.append(el('span', 'row-hint', T.tagInUse[lang](refCount)));
-    del.style.color = 'var(--danger)';
-    actions.append(edit, del);
-    rowEl.append(actions);
+    renderTagRow(rowEl, tag, writable);
     list.append(rowEl);
   }
   box.append(list);
 }
 
-/** 关联信息管理（create/update/delete-linked-info；删除剥离引用） */
+/** 单个标签行：常态（chip + 引用数 + ✎ + ✕）/ 行内编辑 / 行内删除二次确认
+ *  / 被引用时的行内不可删提示（确认按钮返回常态）。 */
+function renderTagRow(rowEl: HTMLDivElement, tag: Tag, writable: boolean): void {
+  const refCount = countTagReferences(model.bookmarks(), tag.id);
+
+  const showNormal = (): void => {
+    rowEl.innerHTML = '';
+    rowEl.classList.remove('rlist-edit');
+    const main = el('span', 'rlist-main');
+    main.append(tagChip(tag)); // 未知颜色回退中性 chip
+    const actions = el('span', 'rlist-actions');
+    actions.append(el('span', 'row-hint', T.refCount[lang](refCount)));
+    const edit = ghostBtn('✎', '编辑', showEdit);
+    edit.disabled = !writable;
+    const del = ghostBtn('✕', '删除', () => (refCount > 0 ? showBlocked() : showConfirm()));
+    del.disabled = !writable;
+    del.style.color = 'var(--danger)';
+    actions.append(edit, del);
+    rowEl.append(main, actions);
+  };
+
+  // 行内编辑：名称 + 颜色下拉 + ✓/✕（重命名全局查重排除自身）
+  const showEdit = (): void => {
+    rowEl.innerHTML = '';
+    rowEl.classList.add('rlist-edit');
+    const nameIn = el('input', 'input') as HTMLInputElement;
+    nameIn.value = tag.name;
+    nameIn.style.maxWidth = '100px';
+    const colorIn = colorSelect(tag.color || 'mauve');
+    const ok = ghostBtn('✓', t('save'), () =>
+      void (async () => {
+        const newName = nameIn.value.trim();
+        if (!newName) return;
+        const res = await client.updateTag(tag.id, newName, colorIn.value());
+        if (isError(res)) {
+          showErr('tag-err', res.message);
+          return;
+        }
+        const known = knownTags.get(tag.id);
+        if (known) knownTags.set(tag.id, { id: tag.id, name: newName, color: colorIn.value() });
+        await model.init(); // 刷新书签内嵌副本 + 各区块
+      })(),
+    );
+    const cancel = ghostBtn('✕', t('cancel'), showNormal);
+    rowEl.append(nameIn, colorIn.wrap, ok, cancel);
+    nameIn.focus();
+    nameIn.select();
+  };
+
+  // 被引用：行内提示无法删除 + 确认按钮返回常态
+  const showBlocked = (): void => {
+    rowEl.innerHTML = '';
+    const back = el('button', 'btn btn-ghost btn-sm', t('gotIt')) as HTMLButtonElement;
+    back.addEventListener('click', showNormal);
+    rowEl.append(el('span', 'row-note', T.tagInUse[lang](refCount)), back);
+  };
+
+  // 未被引用：行内二次确认（删除 / 取消）
+  const showConfirm = (): void => {
+    rowEl.innerHTML = '';
+    const note = el('span', 'row-note', `${T.delTagTitle[lang](tag.name)} ${T.delTagBody[lang]()}`);
+    const yes = el('button', 'btn btn-primary btn-sm', t('delOk')) as HTMLButtonElement;
+    yes.addEventListener('click', () =>
+      void (async () => {
+        const res = await client.deleteTag(tag.id);
+        if (isError(res)) {
+          showErr('tag-err', res.message);
+          showNormal();
+          return;
+        }
+        knownTags.delete(tag.id);
+        await model.init();
+      })(),
+    );
+    const no = el('button', 'btn btn-ghost btn-sm', t('cancel')) as HTMLButtonElement;
+    no.addEventListener('click', showNormal);
+    rowEl.append(note, yes, no);
+  };
+
+  showNormal();
+}
+
+/** 关联信息管理（create/update/delete-linked-info；删除剥离引用）。
+ *  布局与标签管理一致：添加行（名称 + 内容 + ＋）→ 分隔线 → 列表（一行
+ *  一条：名称/内容靠左；引用次数、编辑、删除整体靠右），编辑/删除确认/
+ *  不可删提示全部在本行行内切换。 */
 function renderSettingsLinks(): void {
   const box = $('#settings-links');
   box.innerHTML = '';
   const writable = model.writable();
 
-  box.append(el('div', 'sub-title', t('add')));
   const addRow = el('div', 'gen-row');
   const name = el('input', 'input') as HTMLInputElement;
   name.id = 'new-link-name';
@@ -1714,73 +1729,102 @@ function renderSettingsLinks(): void {
   addRow.append(name, value, add);
   box.append(addRow, errLine('link-err'));
 
-  box.append(el('div', 'sub-title', t('list')));
+  // 与「设置-常规」相同的内容分割线（divider-strong）
+  box.append(divider());
+
   const list = el('div', 'rlist');
   list.id = 'settings-link-list';
   const links = globalLinks();
   if (links.length === 0) list.append(el('div', 'none', t('empty')));
   for (const l of links) {
     const rowEl = el('div', 'rlist-row');
+    renderLinkRow(rowEl, l, writable);
+    list.append(rowEl);
+  }
+  box.append(list);
+}
+
+/** 单条关联信息行：常态（名称+内容 + 引用数 + ✎ + ✕）/ 行内编辑 / 行内删除
+ *  二次确认 / 被引用时的行内不可删提示（确认按钮返回常态）。逻辑同 renderTagRow。 */
+function renderLinkRow(rowEl: HTMLDivElement, l: LinkedInfo, writable: boolean): void {
+  const linkRefCount = countLinkedInfoReferences(model.bookmarks(), l.id);
+
+  const showNormal = (): void => {
+    rowEl.innerHTML = '';
+    rowEl.classList.remove('rlist-edit');
     const main = el('span', 'rlist-main');
-    main.append(el('span', '', l.name), el('span', 'sub mono', l.value));
-    rowEl.append(main);
+    main.append(el('span', '', l.name)); // 列表只显示名称；内容在行内编辑态修改
     const actions = el('span', 'rlist-actions');
-    const edit = ghostBtn('✎', '编辑', () => {
-      rowEl.innerHTML = '';
-      rowEl.classList.add('rlist-edit');
-      const nameIn = el('input', 'input') as HTMLInputElement;
-      nameIn.value = l.name;
-      nameIn.style.maxWidth = '100px';
-      const valueIn = el('input', 'input') as HTMLInputElement;
-      valueIn.value = l.value;
-      const ok = ghostBtn('✓', t('save'), () =>
-        void (async () => {
-          const newName = nameIn.value.trim();
-          if (!newName) return;
-          const res = await client.updateLinkedInfo(l.id, newName, valueIn.value.trim());
-          if (isError(res)) {
-            showErr('link-err', res.message);
-            return;
-          }
-          const known = knownLinks.get(l.id);
-          if (known) knownLinks.set(l.id, { id: l.id, name: newName, value: valueIn.value.trim() });
-          await model.init();
-        })(),
-      );
-      rowEl.append(nameIn, valueIn, ok);
-      nameIn.focus();
-      nameIn.select();
-    });
+    actions.append(el('span', 'row-hint', T.refCount[lang](linkRefCount)));
+    const edit = ghostBtn('✎', '编辑', showEdit);
     edit.disabled = !writable;
-    const linkRefCount = countLinkedInfoReferences(model.bookmarks(), l.id);
-    const del = ghostBtn('✕', '删除', () => {
+    const del = ghostBtn('✕', '删除', () => (linkRefCount > 0 ? showBlocked() : showConfirm()));
+    del.disabled = !writable;
+    del.style.color = 'var(--danger)';
+    actions.append(edit, del);
+    rowEl.append(main, actions);
+  };
+
+  // 行内编辑：名称 + 内容 + ✓/✕
+  const showEdit = (): void => {
+    rowEl.innerHTML = '';
+    rowEl.classList.add('rlist-edit');
+    const nameIn = el('input', 'input') as HTMLInputElement;
+    nameIn.value = l.name;
+    nameIn.style.maxWidth = '100px';
+    const valueIn = el('input', 'input') as HTMLInputElement;
+    valueIn.value = l.value;
+    const ok = ghostBtn('✓', t('save'), () =>
       void (async () => {
-        const ok = await confirmDialog({
-          title: T.delLinkTitle[lang](l.name),
-          body: T.delLinkBody[lang](),
-          okLabel: t('delOk'),
-        });
-        if (!ok) return;
-        const res = await client.deleteLinkedInfo(l.id);
+        const newName = nameIn.value.trim();
+        if (!newName) return;
+        const res = await client.updateLinkedInfo(l.id, newName, valueIn.value.trim());
         if (isError(res)) {
           showErr('link-err', res.message);
           return;
         }
+        const known = knownLinks.get(l.id);
+        if (known) knownLinks.set(l.id, { id: l.id, name: newName, value: valueIn.value.trim() });
+        await model.init();
+      })(),
+    );
+    const cancel = ghostBtn('✕', t('cancel'), showNormal);
+    rowEl.append(nameIn, valueIn, ok, cancel);
+    nameIn.focus();
+    nameIn.select();
+  };
+
+  // 被引用：行内提示无法删除 + 确认按钮返回常态
+  const showBlocked = (): void => {
+    rowEl.innerHTML = '';
+    const back = el('button', 'btn btn-ghost btn-sm', t('gotIt')) as HTMLButtonElement;
+    back.addEventListener('click', showNormal);
+    rowEl.append(el('span', 'row-note', T.linkInUse[lang](linkRefCount)), back);
+  };
+
+  // 未被引用：行内二次确认（删除 / 取消）
+  const showConfirm = (): void => {
+    rowEl.innerHTML = '';
+    const note = el('span', 'row-note', `${T.delLinkTitle[lang](l.name)} ${T.delLinkBody[lang]()}`);
+    const yes = el('button', 'btn btn-primary btn-sm', t('delOk')) as HTMLButtonElement;
+    yes.addEventListener('click', () =>
+      void (async () => {
+        const res = await client.deleteLinkedInfo(l.id);
+        if (isError(res)) {
+          showErr('link-err', res.message);
+          showNormal();
+          return;
+        }
         knownLinks.delete(l.id);
         await model.init();
-      })();
-    });
-    del.disabled = !writable || linkRefCount > 0;
-    if (linkRefCount > 0) del.title = T.linkInUse[lang](linkRefCount);
-    if (linkRefCount > 0) {
-      actions.append(el('span', 'row-hint', T.linkInUse[lang](linkRefCount)));
-    }
-    del.style.color = 'var(--danger)';
-    actions.append(edit, del);
-    rowEl.append(actions);
-    list.append(rowEl);
-  }
-  box.append(list);
+      })(),
+    );
+    const no = el('button', 'btn btn-ghost btn-sm', t('cancel')) as HTMLButtonElement;
+    no.addEventListener('click', showNormal);
+    rowEl.append(note, yes, no);
+  };
+
+  showNormal();
 }
 
 /** 已配对客户端（list-clients 任意状态可读；revoke 即撤；批准在 CLI 侧）

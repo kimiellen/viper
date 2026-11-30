@@ -270,8 +270,10 @@ tbody tr.row-selected {
 .rlist-main { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .rlist-main .sub { color: var(--fg-muted); font-size: var(--text-sm); }
 .rlist-actions { display: flex; gap: var(--space-1); flex-shrink: 0; align-items: center; }
-/* Referenced tag/linkedInfo: delete is disabled; this hint explains why. */
+/* 行内引用计数等短提示（不换行） */
 .row-hint { font-size: 11px; color: var(--muted); margin-right: 6px; white-space: nowrap; }
+/* 行内提示/确认文案（标签删除二次确认、不可删说明）：可换行并占满剩余宽度 */
+.row-note { font-size: 11px; color: var(--muted); flex: 1; min-width: 0; }
 .rlist-row.rlist-edit { flex-wrap: wrap; }
 .gen-row { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .gen-row .input { flex: 1; min-width: 0; padding: var(--space-1) var(--space-2); }
@@ -284,11 +286,6 @@ tbody tr.row-selected {
 .settings-body .input,
 .settings-body .select { padding: var(--space-1) var(--space-2); font-size: var(--text-sm); line-height: 1.5; }
 .swatch { display: inline-block; width: var(--space-3); height: var(--space-3); border-radius: var(--radius-full); flex-shrink: 0; }
-/* 14 色选色器：可点色块，选中项以描边标示（Catppuccin 调色板） */
-.palette { display: flex; gap: var(--space-1); flex-wrap: wrap; align-items: center; }
-.swatch-btn { border: 2px solid transparent; padding: 0; cursor: pointer; }
-.swatch-btn:hover { border-color: var(--fg-muted); }
-.swatch-btn.active { border-color: var(--fg); outline: 1px solid var(--bg); }
 .err-text { color: var(--danger); font-size: var(--text-sm); }
 /* 审计结果列：等宽数字，成功/失败由行内色值区分 */
 .audit-result { font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
