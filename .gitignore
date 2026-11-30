@@ -1,3 +1,8 @@
 /target
 /.cargo-home
 __pycache__/
+
+# 本地草稿：缓存 / 参考代码 / 临时笔记（issues/ 工单刻意保留追踪）
+/.scratch/v1/npm-cache/
+/.scratch/v1/notes/
+/.scratch/vipper-ref/
