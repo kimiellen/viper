@@ -38,9 +38,9 @@ check_out() { # check_out <name> <expected-substring> <actual-output>
 # behavior, not the build).
 # ---------------------------------------------------------------------------
 BUILD_DIR="$REPO/target/debug"
-if [[ ! -x "$BUILD_DIR/viper-core" || ! -x "$BUILD_DIR/viper-cli" || ! -x "$BUILD_DIR/vipper2viper" ]]; then
+if [[ ! -x "$BUILD_DIR/viper-core" || ! -x "$BUILD_DIR/viper-cli" || ! -x "$BUILD_DIR/vipper2viper" || ! -f "$BUILD_DIR/libpam_viper.so" ]]; then
   say "building debug binaries for the fixture..."
-  cargo build -p viper-core -p viper-cli -p vipper2viper || {
+  cargo build -p viper-core -p viper-cli -p vipper2viper -p pam-viper || {
     say "FATAL: cargo build failed"; exit 1; }
 fi
 
@@ -99,6 +99,35 @@ check "linux: default unlock.mode written" \
 check_out "linux: unlock.mode defaults to manual" \
   "manual" "$(cat "$SB/stage$SB/home/.config/viper/unlock.mode" 2>/dev/null)"
 
+# v1.1 login 解锁 payload (DESIGN.md §7.2): module + fragments + identity.
+check "linux: pam_viper.so payload installed" test -f "$PREFIX/share/viper/libpam_viper.so"
+check "linux: viper-lock fragment written" test -f "$PREFIX/share/viper/pam.d/viper-lock"
+check_out "linux: viper-lock runs pam_viper only on success (jump syntax)" \
+  "[success=1 default=ignore]" "$(cat "$PREFIX/share/viper/pam.d/viper-lock" 2>/dev/null)"
+check_out "linux: viper-lock delivers direct from auth" \
+  "pam_viper.so  direct" "$(cat "$PREFIX/share/viper/pam.d/viper-lock" 2>/dev/null)"
+check "linux: sddm.snippet written" test -f "$PREFIX/share/viper/pam.d/sddm.snippet"
+check_out "linux: sddm.snippet captures at auth and delivers at session" \
+  "session  optional  pam_viper.so" "$(cat "$PREFIX/share/viper/pam.d/sddm.snippet" 2>/dev/null)"
+PAM_ID="$SB/stage$SB/home/.local/share/viper/pam.identity"
+check "linux: pam.identity generated" test -f "$PAM_ID"
+PAM_MODE=$(stat -c '%a' "$PAM_ID" 2>/dev/null)
+check_out "linux: pam.identity mode 0600" "600" "$PAM_MODE"
+PAM_SUM_BEFORE=$(sha256sum "$PAM_ID" 2>/dev/null | cut -d' ' -f1)
+check_out "linux: hypridle health check warns when the config is absent" \
+  "loginctl lock-session" "$OUT"
+check_out "linux: guidance lists the PAM root steps" "/etc/pam.d/viper-lock" "$OUT"
+check_out "linux: guidance mentions unlock-mode login" "viper-cli unlock-mode login" "$OUT"
+
+# hypridle wired correctly → the health check passes.
+SBH=$(new_sandbox linux-hypridle)
+mkdir -p "$SBH/home/.config/hypr"
+printf 'general {\n    lock_cmd = pgrep -f lock_shell || /lock.sh\n}\nlistener {\n    on-timeout = loginctl lock-session\n}\n' \
+  > "$SBH/home/.config/hypr/hypridle.conf"
+OUTH=$(run_install "$SBH" VIPER_OS=linux 2>&1)
+check_out "linux: hypridle lock-session wiring passes the health check" \
+  "lock-session wiring OK" "$OUTH"
+
 check_out "linux: guidance prompts pairing approve" "viper-cli pairing approve" "$OUT"
 check_out "linux: guidance shows how to discover the pending fingerprint" "clients.json" "$OUT"
 check_out "linux: guidance walks through the first plaintext export" "export" "$OUT"
@@ -108,6 +137,8 @@ check_out "linux: guidance names the shim client (viper-extension)" "viper-exten
 OUT2=$(run_install "$SB" VIPER_OS=linux 2>&1)
 check "linux: re-run is idempotent (exit 0)" test "$?" -eq 0
 check_out "linux: re-run reports reinstall cleanly" "viper-core" "$OUT2"
+PAM_SUM_AFTER=$(sha256sum "$PAM_ID" 2>/dev/null | cut -d' ' -f1)
+check "linux: re-run keeps pam.identity unchanged" test "$PAM_SUM_BEFORE" = "$PAM_SUM_AFTER"
 
 # Respects XDG_DATA_HOME / XDG_RUNTIME_DIR when set.
 SB_XDG=$(new_sandbox linux-xdg)

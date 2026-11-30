@@ -272,7 +272,8 @@ viper/
 │   ├── viper-core/      # daemon
 │   ├── viper-cli/       # cli + native-shim 子命令
 │   ├── viper-vault/     # 数据模型 + 加密 + 落盘协议（共用库）
-│   └── vipper2viper/    # 迁移工具
+│   ├── vipper2viper/    # 迁移工具
+│   └── pam-viper/       # pam_viper.so（v1.1，Linux login 直通；厚库薄壳）
 ├── extension/           # 现有 vipper 扩展迁入（TS/WXT/MV3）
 └── docs/
 ```

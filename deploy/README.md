@@ -24,10 +24,21 @@ What it does:
 4. **XDG layout** (DESIGN.md §11.3, matching `crates/viper-vault/src/paths.rs`):
    creates `$XDG_DATA_HOME/viper` (default `~/.local/share/viper`),
    `$XDG_CONFIG_HOME/viper` (default `~/.config/viper`, with a default
-   `unlock.mode` = `manual` — the only v1 mode), and the runtime dir
-   `$XDG_RUNTIME_DIR/viper` with mode 0700 (macOS fallback
+   `unlock.mode` = `manual` — switchable via `viper-cli unlock-mode`), and
+   the runtime dir `$XDG_RUNTIME_DIR/viper` with mode 0700 (macOS fallback
    `~/.local/run/viper`).
-5. **Guidance**: prints the post-install walkthrough — start the daemon, load
+5. **v1.1 login 解锁 payload** (Linux; DESIGN.md §7.2): stages
+   `libpam_viper.so` and the pam.d fragments (`viper-lock` dedicated stack,
+   `sddm.snippet`) under `~/.local/share/viper/`, generates the PAM channel
+   identity `pam.identity` (0600, once), and runs the hypridle
+   `loginctl lock-session` health check. The **root steps are printed as
+   guidance and run by the user** (半自动 — the PAM stack of a login chain
+   deserves an eyewitness): install the module to `/usr/lib/security`,
+   install `/etc/pam.d/viper-lock`, append the snippet to
+   `/etc/pam.d/sddm`, point the quickshell lockscreen's `PamContext` at
+   `viper-lock`, then `viper-cli unlock-mode login` and approve the
+   pam.identity fingerprint (binds `session-unlock`).
+6. **Guidance**: prints the post-install walkthrough — start the daemon, load
    the extension once so the shim registers, discover the pending fingerprint
    in `$XDG_DATA_HOME/viper/clients.json` (client name `viper-extension`),
    approve it with `viper-cli pairing approve <fingerprint>`, then create the
@@ -83,8 +94,11 @@ Plain-bash harness (no bats dependency). It installs into a temp `DESTDIR`
 with prebuilt debug binaries and asserts: binaries land and are executable,
 the systemd unit / launchd plist render with the installed paths, the
 manifest is installed with the pinned `allowed_origins` and a rewritten
-`path`, the XDG dirs are created with the runtime dir at 0700, the guidance
-text covers pairing + first export, re-runs are idempotent, failures are
+`path`, the XDG dirs are created with the runtime dir at 0700, the v1.1
+payload lands (module + fragments + `pam.identity` 0600, idempotent across
+re-runs), the hypridle health check warns on missing wiring and passes on a
+correct one, the guidance text covers pairing + first export + the PAM root
+steps, re-runs are idempotent, failures are
 loud and actionable — and it **boots the installed daemon from the staged
 layout** to verify the first-connect → pending registration → out-of-band
 `pairing approve` bootstrap end to end (Linux).

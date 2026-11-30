@@ -7,7 +7,9 @@
 #   3. writes + enables the systemd user unit (Linux) or launchd plist (macOS),
 #   4. installs the Chrome native messaging manifest (pinned allowed_origins),
 #   5. creates the XDG layout (DESIGN.md §11.3; macOS runtime fallback
-#      ~/.local/run/viper/),
+#      ~/.local/run/viper/) + the v1.1 login-unlock payload on Linux
+#      (PAM module + pam.d fragments staged; root steps printed as
+#      guidance for the user to run, §7.2),
 #   6. prints post-install guidance: first `viper-cli pairing approve` for the
 #      shim, then the first plaintext export (ADR-0001 recovery contract).
 #
@@ -111,7 +113,70 @@ say "  config  $CONFIG_DIR"
 say "  runtime $RUNTIME_DIR (0700)"
 if [[ ! -f "$(stage "$CONFIG_DIR")/unlock.mode" ]]; then
   printf 'manual\n' > "$(stage "$CONFIG_DIR")/unlock.mode"
-  say "  wrote $CONFIG_DIR/unlock.mode (manual — the only v1 unlock mode)"
+  say "  wrote $CONFIG_DIR/unlock.mode (manual — the default; switch via \`viper-cli unlock-mode\`)"
+fi
+
+# ---------------------------------------------------------------------------
+# 2b. v1.1 login 解锁 payload (Linux only, DESIGN.md §7.2): the PAM
+# module + pam.d fragments are staged under the PREFIX; the ROOT steps
+# are printed in the final guidance and run BY THE USER (半自动 — 改登录
+# 链路的 PAM 栈值得亲眼过目). pam.identity is generated here (0600).
+# ---------------------------------------------------------------------------
+PAYLOAD_DIR="$VIPER_PREFIX/share/viper"
+if [[ "$OS" = linux ]]; then
+  step "Preparing the v1.1 login unlock payload (DESIGN.md §7.2)"
+  PAM_SO="$BUILD_DIR/libpam_viper.so"
+  [[ -f "$PAM_SO" ]] || \
+    die "missing PAM module $PAM_SO; build it (VIPER_BUILD=1) or fix VIPER_BUILD_DIR"
+  mkdir -p "$(stage "$PAYLOAD_DIR/pam.d")"
+  install -m 0755 "$PAM_SO" "$(stage "$PAYLOAD_DIR")/libpam_viper.so"
+  say "  installed $(stage "$PAYLOAD_DIR")/libpam_viper.so"
+
+  # pam.identity (0600): the PAM channel's dedicated identity private key
+  # (DESIGN.md §7.2/§11.3). Generated ONCE; pam_viper never generates one
+  # (its fingerprint must be approved out-of-band, binding session-unlock).
+  if [[ ! -f "$(stage "$DATA_DIR")/pam.identity" ]]; then
+    head -c 32 /dev/urandom > "$(stage "$DATA_DIR")/pam.identity"
+    chmod 0600 "$(stage "$DATA_DIR")/pam.identity"
+    say "  generated $DATA_DIR/pam.identity (PAM channel identity, 0600)"
+  fi
+
+  # Dedicated screen-unlock stack (ADR-0005): the jump syntax runs
+  # pam_viper ONLY after pam_unix approved the password; `direct`
+  # delivers from the auth phase (quickshell calls no session phase).
+  cat > "$(stage "$PAYLOAD_DIR")/pam.d/viper-lock" <<'PAMLOCK'
+# /etc/pam.d/viper-lock — dedicated screen-unlock PAM stack (ADR-0005).
+# Install:  sudo install -m 0644 viper-lock /etc/pam.d/viper-lock
+# Point the quickshell lockscreen's PamContext at it:  config: "viper-lock".
+auth  [success=1 default=ignore]  pam_unix.so
+auth  requisite                   pam_deny.so
+auth  optional                   pam_viper.so  direct
+PAMLOCK
+
+  # sddm fragment: capture the password at auth (held in module data, no
+  # staging file); session — reached only after a fully successful login —
+  # delivers it to viper-core (DESIGN.md §7.2).
+  cat > "$(stage "$PAYLOAD_DIR")/pam.d/sddm.snippet" <<'PAMSDDM'
+# Appended to /etc/pam.d/sddm — viper login pass-through unlock (§7.2).
+# Back up first, then append the two lines at the END of the file.
+auth     optional  pam_viper.so
+session  optional  pam_viper.so
+PAMSDDM
+  say "  wrote PAM fragments under $(stage "$PAYLOAD_DIR")/pam.d/"
+
+  # 体检 (DESIGN.md §7.2 部署契约): the screen-lock trigger chain must
+  # carry `loginctl lock-session` — that raises logind's LockedHint, the
+  # signal viper locks on in login mode. Missing wiring is fail-open.
+  HYPRIDLE_CONF="$HOME/.config/hypr/hypridle.conf"
+  if [[ ! -f "$HYPRIDLE_CONF" ]]; then
+    say "  warning: $HYPRIDLE_CONF not found; verify your screen-lock chain runs \`loginctl lock-session\` (§7.2 部署契约)"
+  elif ! grep -q "lock-session" "$HYPRIDLE_CONF"; then
+    say "  warning: $HYPRIDLE_CONF has no \`loginctl lock-session\`; login-mode screen-lock auto-lock will fail-open (§7.2)"
+  elif ! grep -q "lock_cmd" "$HYPRIDLE_CONF"; then
+    say "  warning: $HYPRIDLE_CONF has no lock_cmd; the lockscreen may not launch on lock-session"
+  else
+    say "  health check: hypridle lock-session wiring OK ($HYPRIDLE_CONF)"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -269,6 +334,25 @@ cat <<EOF
 
 5. Migrating from vipper? Run:
      vipper2viper <vipper-export.json>
+
+6. v1.1 login 解锁 (optional; Linux; DESIGN.md §7.2): switch when
+   主密码 == 登录密码. The root steps are yours to run (改登录链路，值得过目):
+
+     sudo install -m 0755 $PAYLOAD_DIR/libpam_viper.so /usr/lib/security/pam_viper.so
+     sudo install -m 0644 $PAYLOAD_DIR/pam.d/viper-lock /etc/pam.d/viper-lock
+     sudo cp /etc/pam.d/sddm /etc/pam.d/sddm.bak \
+       && sudo tee -a /etc/pam.d/sddm < $PAYLOAD_DIR/pam.d/sddm.snippet
+
+   Point the quickshell lockscreen's PamContext at the dedicated stack
+   (shim/SddmShim.qml:  PamContext { ... config: "viper-lock" }), then:
+
+     viper-cli unlock-mode login     # double-verifies 主密码 == 登录密码
+
+   The first PAM connect (login or screen unlock) registers pam.identity
+   as pending; approve it (binds session-unlock, §8):
+
+     viper-cli pairing list
+     viper-cli pairing approve <pam fingerprint>
 EOF
 
 if [[ -n "$DESTDIR" ]]; then
