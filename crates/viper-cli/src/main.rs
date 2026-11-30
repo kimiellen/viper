@@ -46,8 +46,9 @@ const USAGE: &str = "usage:
   viper-cli create              create the vault; master password on stdin
   viper-cli unlock              unlock the vault; master password on stdin
   viper-cli lock                lock the vault (keys zeroed)
-  viper-cli get [--wait N] <bookmark-id>/<record-name>   print the secret on stdout
-                  (queues while locked or awaiting a 🔔 decision; --wait N bounds that to N seconds)
+  viper-cli get [--wait N] <bookmark-id>/<record-name>   print the secret on stdout, byte-exact
+                  (no added newline; queues while locked or awaiting a 🔔 decision;
+                  --wait N bounds that to N seconds)
   viper-cli run [--wait N] -e VAR=<bookmark-id>/<record-name> [-e ...] -- <cmd> [args...]
                   fetch each VAR serially, then exec <cmd> with them injected into its
                   environment (消费模式 3, docs/external-integration.md); --wait N
@@ -140,7 +141,16 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     match response {
         Response::Ok => Ok(()),
         Response::Secret { content, .. } => {
-            println!("{content}");
+            // Stable interface (ADR-0004): the secret VERBATIM on stdout —
+            // no cli-added newline (PEM-style secrets end in one already,
+            // so an added byte would make the two indistinguishable).
+            // Explicit write+flush: block-buffered stdout must not lose
+            // bytes on the exit path.
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            write!(stdout, "{content}")
+                .and_then(|()| stdout.flush())
+                .map_err(|e| Failure::runtime(format!("cannot write the secret to stdout: {e}")))?;
             Ok(())
         }
         Response::Status { state } => {

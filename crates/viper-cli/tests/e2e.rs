@@ -208,7 +208,9 @@ fn cli_get_loop_with_pairing_and_capability_matrix() {
         "get failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "s3cr3t-value\n");
+    // Stable-interface contract (ADR-0004): stdout is the secret VERBATIM,
+    // byte-exact — no added trailing newline (PEM keys end in one already).
+    assert_eq!(out.stdout, b"s3cr3t-value");
 
     // Capability matrix: get-exposed means get-only — no list, no
     // create/unlock/lock (spec story 21).
@@ -260,7 +262,7 @@ fn cli_get_loop_with_pairing_and_capability_matrix() {
         "queued get must resume after unlock: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "s3cr3t-value\n");
+    assert_eq!(out.stdout, b"s3cr3t-value");
 
     // Revocation is immediate (spec story 24).
     assert_eq!(
@@ -272,6 +274,37 @@ fn cli_get_loop_with_pairing_and_capability_matrix() {
     let out = rig.cli(&["get", &reference], "");
     assert!(!out.status.success(), "revoked get must fail");
     assert!(String::from_utf8_lossy(&out.stderr).contains("pending pairing approval"));
+}
+
+/// Stable-interface contract (ADR-0004): stdout is the secret VERBATIM.
+/// A multi-line secret whose content already ends in a newline (PEM-style
+/// keys do) round-trips byte-exact — the cli must not add a newline of
+/// its own, or the two trailing newlines would be indistinguishable.
+#[test]
+fn get_stdout_is_byte_exact_for_multiline_secrets() {
+    let rig = Rig::start();
+    rig.provision();
+    rig.approve(&rig.cli_fingerprint());
+    let pem_like = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\ndef456\n-----END OPENSSH PRIVATE KEY-----\n";
+    let Response::PutSecret {
+        reference: pem_ref,
+    } = rig.shim_call(&Request::PutSecret {
+        bookmark_title: "deploy box".into(),
+        record_name: "ssh-private".into(),
+        content: pem_like.into(),
+    })
+    else {
+        panic!("put-secret failed")
+    };
+    whitelist(&rig, &pem_ref);
+
+    let out = rig.cli(&["get", &pem_ref], "");
+    assert!(
+        out.status.success(),
+        "get failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, pem_like.as_bytes(), "byte-exact, no added newline");
 }
 
 #[test]
@@ -504,6 +537,71 @@ fn run_wait_times_out_while_locked() {
     );
     assert!(started.elapsed() >= Duration::from_secs(1));
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// Usage errors exit 2 across ALL subcommands, before any network I/O
+/// (spec story 45: the uniform usage=2 deliberately extends to
+/// pre-existing subcommands like `get`).
+#[test]
+fn usage_errors_exit_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_viper-cli"))
+            .args(args)
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_RUNTIME_DIR", tmp.path().join("run"))
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &[][..],                                // no subcommand
+        &["bogus"][..],                         // unknown subcommand
+        &["get"][..],                           // get without a reference
+        &["get", "x/y", "z/w"][..],             // get with two references
+        &["get", "--wait", "abc", "x/y"][..],   // --wait not a number
+        &["get", "--wait", "1", "--wait", "2", "x/y"][..], // --wait twice
+        &["pairing"][..],                       // pairing without an action
+    ] {
+        let out = cli(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} must be a usage error, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// `run`'s exec failure exits 127 (shell convention: command not
+/// found), after all fetches succeeded.
+#[test]
+fn run_exec_failure_exits_127() {
+    let rig = Rig::start();
+    let reference = rig.provision();
+    rig.approve(&rig.cli_fingerprint());
+    whitelist(&rig, &reference);
+
+    let out = rig.cli(
+        &[
+            "run",
+            "-e",
+            &format!("MY_KEY={reference}"),
+            "--",
+            "/nonexistent/viper-test-binary",
+        ],
+        "",
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(127),
+        "exec failure must exit 127: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot exec"),
+        "clear exec error: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Usage errors exit 2, before any network I/O (no core needed):
