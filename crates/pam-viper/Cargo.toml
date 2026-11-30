@@ -1,0 +1,34 @@
+[package]
+name = "pam-viper"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "pam_viper PAM module: login/lockscreen pass-through unlock for viper-core (DESIGN.md §7.2)"
+
+# Deliberately NOT `[lints] workspace = true`: the workspace forbids
+# unsafe_code, but the PAM entry points (set_data/get_data) and
+# setuid/getpwnam are libc calls. All other workspace lints are mirrored
+# manually (same exception as viper-core).
+[lints.clippy]
+all = "warn"
+
+# Both: the cdylib is the deployable pam_viper.so; the rlib lets tests
+# link the thick library underneath the thin PAM shell.
+[lib]
+name = "pam_viper"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = "1"
+viper-vault = { path = "../viper-vault" }
+zeroize = "1"
+
+# The PAM shell and the privilege-drop path exist only on Linux (§7.2);
+# the pure seams (args, socket-path resolution) build everywhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+pam-bindings = "0.4"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+viper-core = { path = "../viper-core" }
