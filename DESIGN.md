@@ -206,7 +206,7 @@ vault 顶层结构（序列化为单个 `vault.json`）：
     ```
     auth  [success=1 default=ignore]  pam_unix.so
     auth  requisite                   pam_deny.so
-    auth  optional                   pam_viper.so
+    auth  optional                   pam_viper.so  direct
     ```
 - **落锁 = 锁屏时**。core 监听 D-Bus 上 `org.freedesktop.login1` session 的 `LockedHint` 属性变化，锁定即清零密钥（login 模式下激活；manual 模式仍由 `chrome.idle` 过渡方案覆盖）。
 - **部署契约**：锁屏触发链必须带 `loginctl lock-session`（现实中由 hypridle 的 `on-timeout`/`before_sleep_cmd` 接线，`lock_cmd` 拉起锁屏；部署脚本校验此配置，core 启动时观测不到 logind 会话则响亮警告）。落锁信号缺失时 fail-open（不落锁），属已知降级。
