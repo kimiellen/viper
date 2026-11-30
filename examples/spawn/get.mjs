@@ -20,4 +20,4 @@ if (r.status !== 0) {
   process.stderr.write(r.stderr);
   process.exit(r.status ?? 1);
 }
-process.stdout.write(r.stdout); // 密钥原文逐字节（多行保真，无尾换行）
+process.stdout.write(r.stdout); // secret verbatim, byte-exact (ADR-0004: no cli-added newline)

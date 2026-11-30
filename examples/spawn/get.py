@@ -17,4 +17,4 @@ r = subprocess.run(
 if r.returncode != 0:
     sys.stderr.buffer.write(r.stderr)
     sys.exit(r.returncode)
-sys.stdout.buffer.write(r.stdout)  # 密钥原文逐字节（多行保真，无尾换行）
+sys.stdout.buffer.write(r.stdout)  # secret verbatim, byte-exact (ADR-0004: no cli-added newline)

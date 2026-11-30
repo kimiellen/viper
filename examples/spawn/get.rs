@@ -26,7 +26,7 @@ fn main() -> ExitCode {
         std::io::stderr().write_all(&out.stderr).ok();
         return ExitCode::from(out.status.code().unwrap_or(1) as u8);
     }
-    // 密钥原文逐字节（多行保真，无尾换行）
+    // secret verbatim, byte-exact (ADR-0004: no cli-added newline)
     std::io::stdout().write_all(&out.stdout).unwrap();
     ExitCode::SUCCESS
 }

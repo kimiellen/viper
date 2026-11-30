@@ -64,7 +64,7 @@ viper 承诺以下接口**稳定**（破坏其中任何一条 = breaking change�
 
 1. **stdout 契约**：`get` 成功时 stdout = 密钥原文**逐字节**——不追加尾换行（PEM 私钥本身以换行结尾，追加会让两者无法区分）；多行密钥完整保真。消费方应**读全部字节**，不要按行读。
 2. **exit code 语义**：`0` 成功；`1` 取密/运行失败（未配对、⛔ 拒绝、--wait 超时、core 不可达等）；`2` 用法错误（参数形状，任何网络 I/O 之前）；`run` 的目标命令不存在 = `127`；`run` 子进程退出状态原样透传。
-3. **`VIPER_CLIENT_NAME`**：spawn 时设置此环境变量（如 `dsh`），该次连接在配对列表与审计日志中以该名显示。不设置时默认 `viper-cli`。
+3. **`VIPER_CLIENT_NAME`**：spawn 时设置此环境变量（如 `dsh`），该次连接在**配对列表**（`clients.json`）中以该名显示。审计日志记录的是客户端**指纹**——先在配对列表里按名查到指纹，再据此对照审计条目。不设置时默认 `viper-cli`。
 4. **锁定排队与 `--wait`**：vault 锁定或 🔔 待决时取密请求挂起排队，解锁/批准后自动继续；`--wait N` 给单次取密加 N 秒超时（超时 = exit 1），省略 = 无限等。
 
 明确**不**承诺（内部实现，随时可变，请勿依赖）：
@@ -87,7 +87,8 @@ const r = spawnSync('viper-cli', ['get', REF], {
   env: { ...process.env, VIPER_CLIENT_NAME: 'my-app' },
   encoding: 'buffer',
 });
-if (r.status !== 0) throw new Error(`viper-cli get failed (${r.status}): ${r.stderr}`);
+if (r.status === 2) throw new Error(`usage error (caller bug): ${r.stderr}`);
+if (r.status !== 0) throw new Error(`viper-cli get failed (${r.status}): ${r.stderr}`); // 1 = 取密失败/超时
 const secret: Buffer = r.stdout; // 密钥原文逐字节（多行保真，无尾换行）
 ```
 
@@ -99,7 +100,9 @@ import os, subprocess
 r = subprocess.run(["viper-cli", "get", REF],
                    env={**os.environ, "VIPER_CLIENT_NAME": "my-app"},
                    capture_output=True)
-if r.returncode != 0:
+if r.returncode == 2:
+    raise RuntimeError(f"usage error (caller bug): {r.stderr.decode()}")
+if r.returncode != 0:  # 1 = 取密失败/超时
     raise RuntimeError(f"viper-cli get failed ({r.returncode}): {r.stderr.decode()}")
 secret: bytes = r.stdout  # 密钥原文逐字节（多行保真，无尾换行）
 ```
@@ -112,8 +115,11 @@ cmd.Env = append(os.Environ(), "VIPER_CLIENT_NAME=my-app")
 var stdout, stderr bytes.Buffer
 cmd.Stdout, cmd.Stderr = &stdout, &stderr
 if err := cmd.Run(); err != nil {
-    // ExitError.ExitCode(): 1=取密失败 2=用法错误；stderr 有人类可读原因
-    return fmt.Errorf("viper-cli get: %w: %s", err, stderr.String())
+    code := 1
+    var exitErr *exec.ExitError
+    if errors.As(err, &exitErr) { code = exitErr.ExitCode() }
+    if code == 2 { return fmt.Errorf("usage error (caller bug): %s", stderr.String()) }
+    return fmt.Errorf("viper-cli get (%d): %s", code, stderr.String()) // 1 = 取密失败/超时
 }
 secret := stdout.Bytes() // 密钥原文逐字节（多行保真，无尾换行）
 ```
@@ -126,8 +132,10 @@ let out = std::process::Command::new("viper-cli")
     .env("VIPER_CLIENT_NAME", "my-app")
     .output()?;
 if !out.status.success() {
-    // code: Some(1)=取密失败 Some(2)=用法错误；stderr 有人类可读原因
-    return Err(format!("viper-cli get: {}", String::from_utf8_lossy(&out.stderr)).into());
+    let code = out.status.code().unwrap_or(1);
+    let why = String::from_utf8_lossy(&out.stderr);
+    if code == 2 { return Err(format!("usage error (caller bug): {why}").into()); }
+    return Err(format!("viper-cli get ({code}): {why}").into()); // 1 = 取密失败/超时
 }
 let secret: Vec<u8> = out.stdout; // 密钥原文逐字节（多行保真，无尾换行）
 ```
@@ -135,11 +143,12 @@ let secret: Vec<u8> = out.stdout; // 密钥原文逐字节（多行保真，无�
 **C++**（POSIX：fork + exec + pipe，不经 shell）：
 
 ```cpp
-std::string get_secret(const char* ref) {   // <unistd.h> <sys/wait.h> <string> <stdexcept>
+struct Fetch { int code; std::string out; };  // code: 0 成功 / 1 取密失败 / 2 用法错误 / 127 不存在
+static Fetch fetch_secret(const char* ref) {  // <unistd.h> <sys/wait.h> <string> <stdexcept>
     int fds[2];
     if (pipe(fds) != 0) throw std::runtime_error("pipe");
     pid_t pid = fork();
-    if (pid == 0) {                         // 子进程：stdout → pipe
+    if (pid == 0) {                         // 子进程：stdout → pipe（stderr 继承父进程）
         dup2(fds[1], STDOUT_FILENO);
         close(fds[0]); close(fds[1]);
         setenv("VIPER_CLIENT_NAME", "my-app", 1);
@@ -150,11 +159,11 @@ std::string get_secret(const char* ref) {   // <unistd.h> <sys/wait.h> <string> 
     std::string secret; char buf[4096]; ssize_t n;
     while ((n = read(fds[0], buf, sizeof buf)) > 0) secret.append(buf, n);
     close(fds[0]);
-    int status; waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        throw std::runtime_error("viper-cli get failed");
-    return secret;                          // 密钥原文逐字节（多行保真）
+    int status = 0; waitpid(pid, &status, 0);
+    return { WIFEXITED(status) ? WEXITSTATUS(status) : 1, secret };
 }
+// 用法：Fetch r = fetch_secret(ref); r.code == 2 = 调用方 bug；!= 0 = 取密失败；
+// r.out = 密钥原文逐字节（多行保真，无尾换行）
 ```
 
 ## dsh 集成注意

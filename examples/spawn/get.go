@@ -26,5 +26,5 @@ func main() {
 		fmt.Fprintf(os.Stderr, "cannot spawn viper-cli: %v\n", err)
 		os.Exit(1)
 	}
-	os.Stdout.Write(stdout.Bytes()) // 密钥原文逐字节（多行保真，无尾换行）
+	os.Stdout.Write(stdout.Bytes()) // secret verbatim, byte-exact (ADR-0004: no cli-added newline)
 }

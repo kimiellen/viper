@@ -1,5 +1,5 @@
 // spawn `viper-cli get <ref>` (fork + exec + pipe, no shell) and write the
-// secret byte-exact to stdout.
+// secret byte-exact to stdout. The child's exit code is passed through.
 // Usage: c++ -o viper-get get.cpp && ./viper-get <bookmark-id>/<record-name>
 #include <cstdio>
 #include <cstring>
@@ -8,11 +8,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static std::string get_secret(const char* ref) {
+struct Fetch {
+    int code;      // child exit code: 0 ok, 1 fetch failed, 2 usage, 127 exec failed
+    std::string out; // secret verbatim, byte-exact (ADR-0004: no cli-added newline)
+};
+
+static Fetch get_secret(const char* ref) {
     int fds[2];
     if (pipe(fds) != 0) throw std::runtime_error("pipe");
     pid_t pid = fork();
-    if (pid == 0) { // 子进程：stdout → pipe
+    if (pid == 0) { // child: stdout -> pipe (stderr stays inherited)
         dup2(fds[1], STDOUT_FILENO);
         close(fds[0]);
         close(fds[1]);
@@ -28,9 +33,8 @@ static std::string get_secret(const char* ref) {
     close(fds[0]);
     int status = 0;
     waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        throw std::runtime_error("viper-cli get failed");
-    return secret; // 密钥原文逐字节（多行保真，无尾换行）
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    return {code, secret};
 }
 
 int main(int argc, char** argv) {
@@ -39,8 +43,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        std::string secret = get_secret(argv[1]);
-        std::fwrite(secret.data(), 1, secret.size(), stdout);
+        Fetch r = get_secret(argv[1]);
+        if (r.code != 0) return r.code; // exit-code passthrough (2 = caller bug)
+        std::fwrite(r.out.data(), 1, r.out.size(), stdout);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
