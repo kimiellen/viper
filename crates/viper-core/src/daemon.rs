@@ -124,12 +124,13 @@ pub fn run_with_paths(
     }
     let core = Arc::new(Shared::new(booted));
 
-    // logind `LockedHint` watcher (DESIGN.md §7.2): spawned unconditionally
-    // — it reads the CURRENT unlock mode on every poll, so switching modes
-    // via `set-unlock-mode` takes effect immediately (and manual mode never
+    // logind session-lock watcher (DESIGN.md §7.2): spawned
+    // unconditionally — it reads the CURRENT unlock mode on every
+    // resolution pass and every signal, so switching modes via
+    // `set-unlock-mode` takes effect immediately (and manual mode never
     // acts on the signal; chrome.idle owns that mode). Fail-open when no
     // session is observable (warned loudly whenever login mode is active).
-    crate::logind::spawn_locked_hint_watcher(Arc::clone(&core));
+    crate::logind::spawn_session_lock_watcher(Arc::clone(&core));
 
     // Iron rule 2 (spec story 29): after a failed write-through the core
     // keeps serving from memory; this loop retries the flush until the disk

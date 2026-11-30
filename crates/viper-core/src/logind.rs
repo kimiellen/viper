@@ -1,25 +1,33 @@
-//! logind `LockedHint` watcher (DESIGN.md §7.2) — active only in the
-//! `login` unlock mode on Linux. Polls the desktop session's `LockedHint`
-//! property over the D-Bus system bus; a rising edge locks the vault
-//! (keys zeroed). Fail-open (DESIGN.md §13): when no logind desktop
-//! session is observable, the core warns loudly and simply never
-//! auto-locks — manual locking still works.
+//! logind session-lock watcher (DESIGN.md §7.2) — active only in the
+//! `login` unlock mode on Linux.
 //!
-//! Testing seam: session SELECTION and the lock decision are pure
-//! functions (unit-tested here); the D-Bus transport is a thin shell,
-//! exercised on a real machine by the v1.1 manual acceptance checklist
-//! (docs/) — a CI runner has no logind session to observe.
+//! **观测点是 `org.freedesktop.login1.Session` 的 `Lock` 信号,不是
+//! `LockedHint` 属性**(v1.1 真机发现):DESIGN 原稿的 LockedHint 依赖
+//! 会话方调 `SetLockedHint`——GNOME/mutter 会调,但 Hyprland 栈上
+//! (hypridle + quickshell 锁屏)没有任何组件调它,属性永远为 false。
+//! 而 `Lock` 信号由 `loginctl lock-session` 无条件发出(hypridle 的
+//! `lock_cmd` 正是靠它拉起锁屏),是该栈上唯一可靠的锁屏观测点。
+//!
+//! 结构:login 模式下每秒解析一次桌面会话(纯函数 seam,单测),然后
+//! 阻塞在 logind 信号流上;`Lock` → 落锁,`SessionRemoved`(本会话)→
+//! 重新解析。Fail-open(DESIGN.md §13):观测不到 logind 会话时响亮警告、
+//! 不落锁;手工锁定不受影响。
+//!
+//! 已知边界(记录在案):login 模式下通过非 loginctl 途径启动的锁屏
+//! (直接跑 lock.sh)不产生 Lock 信号,vault 不落锁——部署契约
+//! (§7.2)要求锁屏触发链必须带 `loginctl lock-session`;信号流没有
+//! "当前状态"可言,切入 login 模式时屏幕已锁的角落不补锁。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use viper_vault::wire::UnlockMode;
-use zbus::blocking::Connection;
+use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::OwnedObjectPath;
 
 use crate::daemon::Shared;
 
-/// Environment variable overriding the `LockedHint` poll interval
+/// Environment variable overriding the session-resolution retry interval
 /// (milliseconds; default 1000). Test-only knob, same accepted boundary
 /// as `VIPER_KDF_PROFILE`.
 pub const POLL_INTERVAL_ENV: &str = "VIPER_LOCKED_HINT_POLL_MS";
@@ -28,7 +36,6 @@ const LOGIN1: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
 const MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
 const SESSION_IFACE: &str = "org.freedesktop.login1.Session";
-const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 /// One logind session, reduced to what the selection decision needs
 /// (the pure seam). Built from `ListSessions` + per-session properties.
@@ -48,17 +55,51 @@ pub struct SessionInfo {
 /// of the user's (transitional states). `None` = no observable desktop
 /// session: the fail-open path (DESIGN.md §13).
 pub fn select_desktop_session(sessions: &[SessionInfo], uid: u32) -> Option<&SessionInfo> {
-    let graphical = |s: &&SessionInfo| {
-        s.uid == uid && (s.session_type == "wayland" || s.session_type == "x11")
-    };
+    let graphical =
+        |s: &&SessionInfo| s.uid == uid && (s.session_type == "wayland" || s.session_type == "x11");
     sessions
         .iter()
         .find(|s| graphical(s) && s.state == "active")
         .or_else(|| sessions.iter().find(graphical))
 }
 
-/// Spawn the watcher thread (daemon entry, `login` mode only).
-pub fn spawn_locked_hint_watcher(core: Arc<Shared>) {
+/// What a logind signal means for the watched session (pure seam).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// `Session.Lock` on the watched session path: lock the vault.
+    Lock,
+    /// `Manager.SessionRemoved` carrying the watched session's path:
+    /// re-resolve (the user re-logged; the old path is dead).
+    SessionGone,
+    /// Anything else (Unlock, other sessions, other interfaces).
+    Other,
+}
+
+/// Classify one logind broadcast signal. `body_path` is the object path
+/// inside a `SessionRemoved` body (`(session_id, path)`); `None` for
+/// other signals.
+pub fn classify_signal(
+    interface: Option<&str>,
+    member: Option<&str>,
+    path: Option<&str>,
+    body_path: Option<&str>,
+    watched_session: &str,
+) -> SessionEvent {
+    match (interface, member) {
+        (Some(SESSION_IFACE), Some("Lock")) if path == Some(watched_session) => SessionEvent::Lock,
+        (Some(MANAGER_IFACE), Some("SessionRemoved")) if body_path == Some(watched_session) => {
+            SessionEvent::SessionGone
+        }
+        _ => SessionEvent::Other,
+    }
+}
+
+/// Spawn the watcher thread (daemon entry). It reads the CURRENT unlock
+/// mode on every resolution pass and on every signal, so a
+/// `set-unlock-mode` switch takes effect without a core restart; in
+/// `manual` mode it idles without touching D-Bus (chrome.idle owns that
+/// mode, DESIGN.md §7.1).
+pub fn spawn_session_lock_watcher(core: Arc<Shared>) {
     let poll = std::env::var(POLL_INTERVAL_ENV)
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -69,20 +110,9 @@ pub fn spawn_locked_hint_watcher(core: Arc<Shared>) {
         let uid = unsafe { libc::getuid() };
         let mut conn: Option<Connection> = None;
         let mut bus_failure_reported = false;
-        let mut session_path: Option<String> = None;
         let mut reported_missing = false;
-        // `None` = we just entered login mode: the next poll is a fresh
-        // episode (a screen already locked at that moment must lock).
-        let mut prev_hint: Option<bool> = None;
         loop {
-            // The mode is read EVERY poll: `set-unlock-mode` takes effect
-            // without a core restart, and manual mode simply never acts on
-            // the signal (chrome.idle owns that mode, DESIGN.md §7.1).
-            let mode = core.unlock_mode();
-            if mode != UnlockMode::Login {
-                session_path = None;
-                reported_missing = false;
-                prev_hint = None;
+            if core.unlock_mode() != UnlockMode::Login {
                 std::thread::sleep(poll);
                 continue;
             }
@@ -103,66 +133,87 @@ pub fn spawn_locked_hint_watcher(core: Arc<Shared>) {
                     }
                 }
             }
-            let Some(conn) = conn.as_ref() else {
+            let Some(conn_ref) = conn.as_ref() else {
                 unreachable!("connection established above");
             };
-            if session_path.is_none() {
-                session_path = fetch_sessions(conn, uid)
-                    .ok()
-                    .and_then(|sessions| {
-                        select_desktop_session(&sessions, uid).map(|s| s.path.clone())
-                    });
-                match (&session_path, reported_missing) {
-                    (None, false) => {
-                        eprintln!(
-                            "viper-core: login mode is configured but no ACTIVE graphical \
-                             logind session is observable for uid {uid}; screen-lock auto-lock \
-                             is DISABLED (fail-open, DESIGN.md §13) — manual locking still works"
-                        );
-                        reported_missing = true;
-                    }
-                    (Some(_), true) => {
-                        eprintln!(
-                            "viper-core: a logind desktop session appeared; screen-lock \
-                             auto-lock is now active"
-                        );
-                        reported_missing = false;
-                    }
-                    _ => {}
+            let Some(session) = fetch_sessions(conn_ref, uid)
+                .ok()
+                .and_then(|sessions| select_desktop_session(&sessions, uid).cloned())
+            else {
+                if !reported_missing {
+                    eprintln!(
+                        "viper-core: login mode is configured but no ACTIVE graphical \
+                         logind session is observable for uid {uid}; screen-lock auto-lock \
+                         is DISABLED (fail-open, DESIGN.md §13) — manual locking still works"
+                    );
+                    reported_missing = true;
                 }
+                std::thread::sleep(poll);
+                continue;
+            };
+            if reported_missing {
+                eprintln!(
+                    "viper-core: a logind desktop session appeared; screen-lock auto-lock \
+                     is now active"
+                );
+                reported_missing = false;
             }
-            if let Some(path) = session_path.clone() {
-                match locked_hint(conn, &path) {
-                    Ok(hint) => {
-                        if should_lock(mode, hint, prev_hint) {
-                            // Rising edge (or freshly entering login mode
-                            // with the screen already locked): zero the
-                            // keys (DESIGN.md §7.2).
-                            eprintln!(
-                                "viper-core: screen locked (logind LockedHint); vault keys zeroed"
-                            );
-                            core.lock_now();
-                        }
-                        prev_hint = Some(hint);
-                    }
-                    Err(_) => {
-                        // The session object vanished (re-login); resolve
-                        // again on the next poll.
-                        session_path = None;
-                    }
-                }
+            eprintln!(
+                "viper-core: watching logind session {} for Lock signals",
+                session.path
+            );
+            if watch_session_lock(conn_ref, &session.path, &core).is_err() {
+                // The D-Bus connection died; reconnect on the next pass.
+                conn = None;
             }
-            std::thread::sleep(poll);
         }
     });
 }
 
-/// Pure decision seam: with `prev` = the previous poll's LockedHint
-/// (`None` right after entering login mode), should this poll lock?
-/// Only `login` mode ever acts (DESIGN.md §7); a rising edge, the first
-/// poll of an episode, or a screen already locked at that moment locks.
-fn should_lock(mode: UnlockMode, hint: bool, prev: Option<bool>) -> bool {
-    mode == UnlockMode::Login && hint && prev != Some(true)
+/// Block on the logind signal stream until the watched session locks or
+/// vanishes. Broad match rule (all logind signals — low volume), each
+/// message classified by the pure seam.
+fn watch_session_lock(
+    conn: &Connection,
+    session_path: &str,
+    core: &Arc<Shared>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(LOGIN1)?
+        .build();
+    let iter = MessageIterator::for_match_rule(rule, conn, None)?;
+    for msg in iter {
+        let msg = msg?; // a stream error ends the watch; caller reconnects
+        let header = msg.header();
+        let interface = header.interface().map(|i| i.as_str());
+        let member = header.member().map(|m| m.as_str());
+        let path = header.path().map(|p| p.as_str());
+        // SessionRemoved's watched path lives in the body, not the header.
+        let body_path: Option<String> = if member == Some("SessionRemoved") {
+            msg.body()
+                .deserialize::<(String, OwnedObjectPath)>()
+                .ok()
+                .map(|(_, p)| p.to_string())
+        } else {
+            None
+        };
+        match classify_signal(interface, member, path, body_path.as_deref(), session_path) {
+            SessionEvent::Lock => {
+                // Read the mode at signal time (not arm time): a switch to
+                // manual while armed must not lock on the next signal.
+                if core.unlock_mode() == UnlockMode::Login {
+                    eprintln!(
+                        "viper-core: screen locked (logind Session.Lock); vault keys zeroed"
+                    );
+                    core.lock_now();
+                }
+            }
+            SessionEvent::SessionGone => return Ok(()), // re-resolve
+            SessionEvent::Other => {}
+        }
+    }
+    Ok(())
 }
 
 /// `ListSessions` → per-candidate `Type`/`State` properties, restricted
@@ -196,11 +247,6 @@ fn fetch_sessions(
         .collect()
 }
 
-fn locked_hint(conn: &Connection, path: &str) -> Result<bool, Box<dyn std::error::Error>> {
-    let value = get_property(conn, path, "LockedHint")?;
-    Ok(value.downcast_ref::<bool>()?)
-}
-
 fn session_property(
     conn: &Connection,
     path: &str,
@@ -218,7 +264,7 @@ fn get_property(
     let reply = conn.call_method(
         Some(LOGIN1),
         path,
-        Some(PROPERTIES_IFACE),
+        Some("org.freedesktop.DBus.Properties"),
         "Get",
         &(SESSION_IFACE, name),
     )?;
@@ -260,18 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn should_lock_only_in_login_mode_on_a_rising_edge() {
-        assert!(!should_lock(UnlockMode::Manual, true, None));
-        assert!(!should_lock(UnlockMode::Manual, true, Some(false)));
-        // Entering login mode with the screen already locked: lock.
-        assert!(should_lock(UnlockMode::Login, true, None));
-        // Rising edge locks; a steady locked screen does not re-lock.
-        assert!(should_lock(UnlockMode::Login, true, Some(false)));
-        assert!(!should_lock(UnlockMode::Login, true, Some(true)));
-        assert!(!should_lock(UnlockMode::Login, false, Some(true)));
-    }
-
-    #[test]
     fn no_graphical_session_is_fail_open() {
         let sessions = [
             session("/s/_1", 1000, "tty", "active"),
@@ -279,5 +313,64 @@ mod tests {
         ];
         assert!(select_desktop_session(&sessions, 1000).is_none());
         assert!(select_desktop_session(&[], 1000).is_none());
+    }
+
+    #[test]
+    fn classifies_lock_only_on_the_watched_session_path() {
+        let watched = "/org/freedesktop/login1/session/_3";
+        // Lock on the watched session.
+        assert_eq!(
+            classify_signal(Some(SESSION_IFACE), Some("Lock"), Some(watched), None, watched),
+            SessionEvent::Lock
+        );
+        // Lock on a DIFFERENT session (multi-seat): ignore.
+        assert_eq!(
+            classify_signal(
+                Some(SESSION_IFACE),
+                Some("Lock"),
+                Some("/org/freedesktop/login1/session/_9"),
+                None,
+                watched
+            ),
+            SessionEvent::Other
+        );
+        // Unlock on the watched session: not a lock trigger.
+        assert_eq!(
+            classify_signal(Some(SESSION_IFACE), Some("Unlock"), Some(watched), None, watched),
+            SessionEvent::Other
+        );
+    }
+
+    #[test]
+    fn classifies_session_removed_by_body_path() {
+        let watched = "/org/freedesktop/login1/session/_3";
+        let manager = "/org/freedesktop/login1";
+        assert_eq!(
+            classify_signal(
+                Some(MANAGER_IFACE),
+                Some("SessionRemoved"),
+                Some(manager),
+                Some(watched),
+                watched
+            ),
+            SessionEvent::SessionGone
+        );
+        // Another session's removal: keep watching.
+        assert_eq!(
+            classify_signal(
+                Some(MANAGER_IFACE),
+                Some("SessionRemoved"),
+                Some(manager),
+                Some("/org/freedesktop/login1/session/_9"),
+                watched
+            ),
+            SessionEvent::Other
+        );
+        // Unrelated interfaces/members never act.
+        assert_eq!(
+            classify_signal(Some(MANAGER_IFACE), Some("UserNew"), Some(manager), None, watched),
+            SessionEvent::Other
+        );
+        assert_eq!(classify_signal(None, None, None, None, watched), SessionEvent::Other);
     }
 }

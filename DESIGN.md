@@ -208,11 +208,11 @@ vault 顶层结构（序列化为单个 `vault.json`）：
     auth  requisite                   pam_deny.so
     auth  optional                   pam_viper.so  direct
     ```
-- **落锁 = 锁屏时**。core 监听 D-Bus 上 `org.freedesktop.login1` session 的 `LockedHint` 属性变化，锁定即清零密钥（login 模式下激活；manual 模式仍由 `chrome.idle` 过渡方案覆盖）。
+- **落锁 = 锁屏时**。core 订阅 logind 会话对象的 `Session.Lock` D-Bus 信号（`loginctl lock-session` 无条件发出；hypridle 的 `lock_cmd` 正是靠它拉起锁屏），收到即清零密钥。login 模式下激活；manual 模式仍由 `chrome.idle` 过渡方案覆盖。**不用 `LockedHint` 属性**：它依赖会话方调 `SetLockedHint`，GNOME/mutter 会调，但 Hyprland 栈没有任何组件调（v1.1 真机发现，属性恒为 false）。
 - **部署契约**：锁屏触发链必须带 `loginctl lock-session`（现实中由 hypridle 的 `on-timeout`/`before_sleep_cmd` 接线，`lock_cmd` 拉起锁屏；部署脚本校验此配置，core 启动时观测不到 logind 会话则响亮警告）。落锁信号缺失时 fail-open（不落锁），属已知降级。
 - **PAM 通道身份**：`pam_viper.so` 与 core 的 socket 通道使用专用身份私钥（`pam.identity`，见 §11.3），core 从其派生指纹（类 shim.identity 机制），配对时绑定 `session-unlock` 能力（§8）。锁屏路径以用户身份运行直接可读；sddm 路径以 root 运行，读后 setuid。
 - **派生失败 = 待恢复态**：PAM 捕获的密码派生不出正确密钥（登录密码已变更）时，core 进入明确的"待恢复"锁定态（纯内存态，core 重启回落普通 locked），响亮报错（扩展横幅 + cli 明确错误），绝不重试轰炸、绝不误初始化新库。仅 PAM 路径触发；扩展手动输错维持普通错误。恢复走 ADR-0001 的恢复合同或手动输入正确密码。
-- **跨 DM/WM 兼容性**：PAM 是所有显示管理器的通用层；`LockedHint` 是 logind 提供的 WM 无关观测点。
+- **跨 DM/WM 兼容性**：PAM 是所有显示管理器的通用层；`Session.Lock` 信号是 logind 提供的 WM 无关观测点（`LockedHint` 属性在 Hyprland 栈上无人设置，不可用）。
 
 ### 7.3 login 模式 — macOS（v1.1）
 
