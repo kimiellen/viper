@@ -172,6 +172,8 @@ pub struct Core {
     /// The configured unlock mode (DESIGN.md §7, GLOSSARY 解锁模式),
     /// loaded once at boot from `unlock.mode` and reported in `status`.
     unlock_mode: UnlockMode,
+    /// The config file `set-unlock-mode` writes (DESIGN.md §7/§11.3).
+    unlock_mode_path: std::path::PathBuf,
 }
 
 impl Core {
@@ -182,11 +184,22 @@ impl Core {
     /// mode defaults to `manual` (the only pre-v1.1 mode); the daemon
     /// boots with [`Self::boot_with_mode`] using the configured value.
     pub fn boot(store: VaultStore, kdf_for_create: KdfParams) -> Self {
-        Self::boot_with_mode(store, kdf_for_create, UnlockMode::Manual)
+        Self::boot_with_mode(
+            store,
+            kdf_for_create,
+            UnlockMode::Manual,
+            viper_vault::paths::unlock_mode_path(),
+        )
     }
 
-    /// As [`Self::boot`], with an explicit unlock mode (DESIGN.md §7).
-    pub fn boot_with_mode(store: VaultStore, kdf_for_create: KdfParams, unlock_mode: UnlockMode) -> Self {
+    /// As [`Self::boot`], with an explicit unlock mode (DESIGN.md §7) and
+    /// the config file `set-unlock-mode` writes (tests use temp paths).
+    pub fn boot_with_mode(
+        store: VaultStore,
+        kdf_for_create: KdfParams,
+        unlock_mode: UnlockMode,
+        unlock_mode_path: std::path::PathBuf,
+    ) -> Self {
         let runtime = if store.exists() {
             match store.load() {
                 Ok(vault) => Runtime::Locked(vault),
@@ -234,6 +247,7 @@ impl Core {
             prompts: Vec::new(),
             token_ttl_ms: DEFAULT_TOKEN_TTL_MS,
             unlock_mode,
+            unlock_mode_path,
         }
     }
 
@@ -334,6 +348,15 @@ impl Core {
             }
             Request::RevokeClient { fingerprint } => return self.revoke_client(client, fingerprint),
             Request::ListClients => return self.list_clients(),
+            // `set-unlock-mode` (DESIGN.md §7): reachable from ANY same-UID
+            // local client, same justification as the pairing-admin ops
+            // above — and for `login` the key verification inside
+            // [`Self::set_unlock_mode`] is itself the authorization proof
+            // (only the master-password holder can pass it). `manual` is
+            // always a safe fallback.
+            Request::SetUnlockMode { mode, master_password } => {
+                return self.set_unlock_mode(*mode, master_password)
+            }
             _ => {}
         }
         // Pairing gate: pending (or unknown) clients get NOTHING.
@@ -586,7 +609,8 @@ impl Core {
             Request::DestroyVault => self.destroy_vault(client),
             Request::ApproveClient { .. }
             | Request::RevokeClient { .. }
-            | Request::ListClients => {
+            | Request::ListClients
+            | Request::SetUnlockMode { .. } => {
                 unreachable!("handled above")
             }
         }
@@ -1680,6 +1704,47 @@ impl Core {
         Response::Ok
     }
 
+    /// `set-unlock-mode` (DESIGN.md §7; `viper-cli unlock-mode`): switch
+    /// the unlock mode. Switching TO `login` proves the caller holds the
+    /// master password: the vault must be unlocked and the submitted
+    /// password must derive the CURRENT key (the cli additionally
+    /// verifies it against the login PAM stack — both halves of the
+    /// double check in §7). Switching to `manual` is always a safe
+    /// fallback and needs no proof.
+    fn set_unlock_mode(&mut self, mode: UnlockMode, master_password: &str) -> Response {
+        if mode == UnlockMode::Login {
+            let password = Zeroizing::new(master_password.as_bytes().to_vec());
+            let verified = {
+                let unlocked = match self.unlocked_mut() {
+                    Ok(u) => u,
+                    Err(response) => return response,
+                };
+                match unlocked.vault.unlock(&password) {
+                    Ok(key) => key.expose_secret() == unlocked.key.expose_secret(),
+                    Err(_) => false,
+                }
+            };
+            if !verified {
+                return error(
+                    ErrorCode::WrongPassword,
+                    "the submitted password is not the current master password",
+                );
+            }
+        }
+        let path = self.unlock_mode_path.clone();
+        match crate::mode::write_unlock_mode(&path, mode) {
+            Ok(()) => {
+                eprintln!("viper-core: unlock mode switched to {mode:?} (set-unlock-mode)");
+                self.unlock_mode = mode;
+                Response::Ok
+            }
+            Err(e) => error(
+                ErrorCode::Internal,
+                format!("failed to write {}: {e}", path.display()),
+            ),
+        }
+    }
+
     fn lock(&mut self) -> Response {
         // Tokens and 🔔 prompts are wiped on lock (spec story 23;
         // DESIGN.md §8): queued fetches re-evaluate after unlock — 🔔
@@ -2676,7 +2741,12 @@ mod tests {
         shim.save(&dir.path().join("shim.identity")).unwrap();
         let fp = shim.fingerprint();
         let store = VaultStore::open(dir.path()).unwrap();
-        let mut core = Core::boot_with_mode(store, KdfParams::for_testing(), UnlockMode::Login);
+        let mut core = Core::boot_with_mode(
+            store,
+            KdfParams::for_testing(),
+            UnlockMode::Login,
+            dir.path().join("config/unlock.mode"),
+        );
         core.register_client(&fp, "test shim");
         core.handle(
             &Request::ApproveClient {
@@ -2705,7 +2775,12 @@ mod tests {
         pam.save(&dir.path().join("pam.identity")).unwrap();
         let pam_fp = pam.fingerprint();
         let store = VaultStore::open(dir.path()).unwrap();
-        let mut core = Core::boot_with_mode(store, KdfParams::for_testing(), UnlockMode::Login);
+        let mut core = Core::boot_with_mode(
+            store,
+            KdfParams::for_testing(),
+            UnlockMode::Login,
+            dir.path().join("config/unlock.mode"),
+        );
         core.register_client(&shim_fp, "test shim");
         assert_eq!(
             core.handle(
@@ -2945,6 +3020,129 @@ mod tests {
                 "{request:?} must be forbidden for a session-unlock client"
             );
         }
+    }
+
+    /// A booted core (explicit mode + temp config path) with an approved
+    /// `full` shim client.
+    fn core_with_config(unlock_mode: UnlockMode) -> (Core, tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = Identity::generate();
+        shim.save(&dir.path().join("shim.identity")).unwrap();
+        let fp = shim.fingerprint();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let mut core = Core::boot_with_mode(
+            store,
+            KdfParams::for_testing(),
+            unlock_mode,
+            dir.path().join("config/unlock.mode"),
+        );
+        core.register_client(&fp, "test shim");
+        core.handle(
+            &Request::ApproveClient {
+                fingerprint: fp.clone(),
+            },
+            &fp,
+        );
+        (core, dir, fp)
+    }
+
+    /// `set-unlock-mode` (DESIGN.md §7): the login switch proves holding
+    /// the master password (unlocked vault + derived-key match); manual
+    /// needs no proof. Both persist the config file.
+    #[test]
+    fn set_unlock_mode_verifies_and_persists() {
+        let (mut core, dir, fp) = core_with_config(UnlockMode::Manual);
+        let config_path = dir.path().join("config/unlock.mode");
+        assert_eq!(
+            core.handle(
+                &Request::Create {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+
+        // The login switch rejects a wrong password: nothing is written,
+        // the mode stays manual.
+        let set_login = |core: &mut Core, password: &str| {
+            core.handle(
+                &Request::SetUnlockMode {
+                    mode: UnlockMode::Login,
+                    master_password: password.into(),
+                },
+                &fp,
+            )
+        };
+        assert!(matches!(
+            set_login(&mut core, "not-the-master-password"),
+            Response::Error {
+                code: ErrorCode::WrongPassword,
+                ..
+            }
+        ));
+        assert!(!config_path.exists());
+        assert!(matches!(
+            core.handle(&Request::Status, &fp),
+            Response::Status {
+                unlock_mode: UnlockMode::Manual,
+                ..
+            }
+        ));
+
+        // …and refuses outright from the locked state.
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert!(matches!(
+            set_login(&mut core, "pw"),
+            Response::Error {
+                code: ErrorCode::Locked,
+                ..
+            }
+        ));
+        assert!(!config_path.exists());
+
+        // The right password (proven == the master key) switches and
+        // persists; status reports the new mode immediately.
+        assert_eq!(
+            core.handle(
+                &Request::Unlock {
+                    master_password: "pw".into()
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert_eq!(set_login(&mut core, "pw"), Response::Ok);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "login\n");
+        assert_eq!(
+            core.handle(&Request::Status, &fp),
+            Response::Status {
+                state: VaultState::Unlocked,
+                unlock_mode: UnlockMode::Login
+            }
+        );
+
+        // The manual fallback works even from the locked state (no proof
+        // required — manual is always safe).
+        assert_eq!(core.handle(&Request::Lock, &fp), Response::Ok);
+        assert_eq!(
+            core.handle(
+                &Request::SetUnlockMode {
+                    mode: UnlockMode::Manual,
+                    master_password: String::new(),
+                },
+                &fp
+            ),
+            Response::Ok
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "manual\n");
+        assert!(matches!(
+            core.handle(&Request::Status, &fp),
+            Response::Status {
+                unlock_mode: UnlockMode::Manual,
+                ..
+            }
+        ));
     }
 
     #[test]

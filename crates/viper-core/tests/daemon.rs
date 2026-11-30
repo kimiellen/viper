@@ -495,3 +495,57 @@ fn unlock_mode_config_is_reported_in_status() {
         }
     );
 }
+
+#[test]
+fn set_unlock_mode_over_the_wire() {
+    // DESIGN.md §7: `set-unlock-mode` persists the config file and takes
+    // effect immediately; the login switch verifies the submitted
+    // password against the CURRENT vault key.
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config/viper/unlock.mode");
+    let core = CoreHandle::spawn_in(tmp);
+    let alice = core.approved_shim();
+    assert_eq!(
+        core.call(
+            &alice,
+            &Request::Create {
+                master_password: "hunter2".into()
+            }
+        ),
+        Response::Ok
+    );
+    // Wrong password: wrong-password, nothing written, mode unchanged.
+    assert!(matches!(
+        core.call(
+            &alice,
+            &Request::SetUnlockMode {
+                mode: UnlockMode::Login,
+                master_password: "hunter3".into()
+            }
+        ),
+        Response::Error {
+            code: ErrorCode::WrongPassword,
+            ..
+        }
+    ));
+    assert!(!config.exists());
+    // The right password (== the master key) switches and persists.
+    assert_eq!(
+        core.call(
+            &alice,
+            &Request::SetUnlockMode {
+                mode: UnlockMode::Login,
+                master_password: "hunter2".into()
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "login\n");
+    assert_eq!(
+        core.call(&alice, &Request::Status),
+        Response::Status {
+            state: VaultState::Unlocked,
+            unlock_mode: UnlockMode::Login
+        }
+    );
+}

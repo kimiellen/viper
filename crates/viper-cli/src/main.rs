@@ -39,7 +39,7 @@ use std::process::ExitCode;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use viper_vault::channel::{self, Identity};
 use viper_vault::paths;
-use viper_vault::wire::{Request, Response};
+use viper_vault::wire::{Request, Response, UnlockMode};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
@@ -56,6 +56,9 @@ const USAGE: &str = "usage:
   viper-cli pairing list                        list paired/pending clients (fingerprints, state, capability)
   viper-cli pairing approve <fingerprint>     approve a pending client (out-of-band)
   viper-cli pairing revoke <fingerprint>      revoke a client, effective immediately
+  viper-cli unlock-mode manual|login    switch the unlock mode (DESIGN.md §7); `login` reads the
+                  master password from stdin and verifies it twice: against the login PAM
+                  stack locally AND against the current vault key in core
   viper-cli native-shim         native messaging shim: stdio frames <-> UDS frames, verbatim";
 
 /// Exit-code taxonomy: usage errors exit 2 (bad arguments, before any
@@ -134,6 +137,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         Some("pairing") if args.len() == 3 && args[1] == "revoke" => Request::RevokeClient {
             fingerprint: args[2].clone(),
         },
+        Some("unlock-mode") if args.len() == 2 => unlock_mode_request(&args[1])?,
         _ => return Err(Failure::usage(USAGE.to_string())),
     };
 
@@ -278,6 +282,89 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             Ok(())
         }
     }
+}
+
+/// Parse `unlock-mode <manual|login>` (DESIGN.md §7). The `login` switch
+/// is double-verified: ① locally against the login PAM stack (proves the
+/// password IS the desktop login password), ② in core against the current
+/// vault key (proves it IS the master password). `manual` needs nothing —
+/// it is always a safe fallback.
+fn unlock_mode_request(mode_arg: &str) -> Result<Request, Failure> {
+    let mode = match mode_arg {
+        "manual" => UnlockMode::Manual,
+        "login" => UnlockMode::Login,
+        _ => return Err(Failure::usage(USAGE.to_string())),
+    };
+    let master_password = if mode == UnlockMode::Login {
+        let password = read_password()?;
+        verify_against_login_pam(&password)?;
+        password
+    } else {
+        String::new()
+    };
+    Ok(Request::SetUnlockMode {
+        mode,
+        master_password,
+    })
+}
+
+/// `unlock-mode login` step ①: authenticate the current user against the
+/// `login` PAM stack (pam_authenticate). Only when this passes does the
+/// cli proceed to step ② (the core's key verification).
+#[cfg(target_os = "linux")]
+fn verify_against_login_pam(password: &str) -> Result<(), Failure> {
+    use pam_client::{Context, ConversationHandler, ErrorCode, Flag};
+
+    /// Feeds the stdin password to every PAM prompt; info/error messages
+    /// go to stderr (they explain WHY a check failed, e.g. faillock).
+    struct Conv<'a> {
+        password: &'a str,
+    }
+    impl ConversationHandler for Conv<'_> {
+        fn prompt_echo_on(
+            &mut self,
+            _prompt: &std::ffi::CStr,
+        ) -> Result<std::ffi::CString, ErrorCode> {
+            std::ffi::CString::new(self.password).map_err(|_| ErrorCode::BUF_ERR)
+        }
+        fn prompt_echo_off(
+            &mut self,
+            _prompt: &std::ffi::CStr,
+        ) -> Result<std::ffi::CString, ErrorCode> {
+            std::ffi::CString::new(self.password).map_err(|_| ErrorCode::BUF_ERR)
+        }
+        fn text_info(&mut self, msg: &std::ffi::CStr) {
+            eprintln!("pam login: {}", msg.to_string_lossy());
+        }
+        fn error_msg(&mut self, msg: &std::ffi::CStr) {
+            eprintln!("pam login: {}", msg.to_string_lossy());
+        }
+    }
+
+    let username = std::env::var("USER").map_err(|_| {
+        Failure::runtime(
+            "USER is not set; cannot resolve the current user for the login PAM check".to_string(),
+        )
+    })?;
+    let mut context = Context::new("login", Some(&username), Conv { password })
+        .map_err(|e| Failure::runtime(format!("cannot open the login PAM context: {e}")))?;
+    context.authenticate(Flag::NONE).map_err(|e| {
+        Failure::runtime(format!(
+            "the submitted password does not authenticate against the login PAM stack ({e}); \
+             `unlock-mode login` requires 主密码 == 登录密码"
+        ))
+    })?;
+    Ok(())
+}
+
+/// The PAM login check exists only on Linux (§7.2); on other platforms
+/// `unlock-mode login` is not yet supported (macOS keychain unlock is the
+/// v1.1 second batch, §7.3).
+#[cfg(not(target_os = "linux"))]
+fn verify_against_login_pam(_password: &str) -> Result<(), Failure> {
+    Err(Failure::usage(
+        "unlock-mode login is not supported on this platform yet".to_string(),
+    ))
 }
 
 /// Parse `get` arguments: `get <条目引用> [--wait N]` (flag order-free).

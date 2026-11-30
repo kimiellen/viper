@@ -347,6 +347,17 @@ pub enum Request {
     /// security records (clients.json, audit.log, shim.identity) are NOT
     /// touched. Audited.
     DestroyVault,
+    /// Switch the unlock mode (DESIGN.md §7; `viper-cli unlock-mode`).
+    /// Like the pairing-admin ops, accepted from ANY same-UID local
+    /// client — for `login`, the verification of `master_password`
+    /// against the current key (in the unlocked vault) is itself the
+    /// authorization proof; switching to `manual` is always a safe
+    /// fallback. `master_password` is required and verified only when
+    /// switching TO `login`.
+    SetUnlockMode {
+        mode: UnlockMode,
+        master_password: String,
+    },
 }
 
 /// A tag as the management UI submits it: `id` absent = create a new
@@ -1184,6 +1195,17 @@ mod tests {
         assert_eq!(json["result"], "tag-created");
         let json = serde_json::to_value(Response::LinkedInfoCreated { id: "l".into() }).unwrap();
         assert_eq!(json["result"], "linked-info-created");
+    }
+
+    #[test]
+    fn set_unlock_mode_op_is_kebab_case() {
+        let json = serde_json::to_value(Request::SetUnlockMode {
+            mode: UnlockMode::Login,
+            master_password: "pw".into(),
+        })
+        .unwrap();
+        assert_eq!(json["op"], "set-unlock-mode");
+        assert_eq!(json["mode"], "login");
     }
 
     #[test]

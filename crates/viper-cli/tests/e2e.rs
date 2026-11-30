@@ -539,6 +539,44 @@ fn run_wait_times_out_while_locked() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
+/// `unlock-mode manual` (DESIGN.md §7): the cli binary switches the mode
+/// back and the core persists the config; status reflects it. (The
+/// `login` switch's PAM step runs against the REAL login stack — covered
+/// by the v1.1 manual acceptance checklist; the core's key-verification
+/// half is covered in viper-core's daemon tests.)
+#[test]
+fn unlock_mode_manual_via_cli_binary() {
+    let rig = Rig::start();
+    rig.provision();
+    let config = rig.data_home.join("../config/viper/unlock.mode");
+
+    let out = rig.cli(&["unlock-mode", "manual"], "");
+    assert!(
+        out.status.success(),
+        "unlock-mode manual failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "manual\n");
+}
+
+#[test]
+fn unlock_mode_login_rejects_via_pam_check_before_touching_the_core() {
+    let rig = Rig::start();
+    rig.provision();
+    let config = rig.data_home.join("../config/viper/unlock.mode");
+    // A password that is NOT the real login password fails step ① (the
+    // local login-PAM authentication) before any core contact — the
+    // config is never written.
+    let out = rig.cli(&["unlock-mode", "login"], "definitely-not-the-login-password\n");
+    assert!(!out.status.success(), "login switch must fail");
+    assert!(!config.exists(), "the config must not be written");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("login PAM stack"),
+        "clear double-verification message, got: {stderr}"
+    );
+}
+
 /// Usage errors exit 2 across ALL subcommands, before any network I/O
 /// (spec story 45: the uniform usage=2 deliberately extends to
 /// pre-existing subcommands like `get`).
@@ -561,6 +599,8 @@ fn usage_errors_exit_2() {
         &["get", "--wait", "abc", "x/y"][..],   // --wait not a number
         &["get", "--wait", "1", "--wait", "2", "x/y"][..], // --wait twice
         &["pairing"][..],                       // pairing without an action
+        &["unlock-mode"][..],                   // unlock-mode without a mode
+        &["unlock-mode", "bogus"][..],          // unlock-mode with an unknown mode
     ] {
         let out = cli(args);
         assert_eq!(

@@ -108,7 +108,8 @@ pub fn run_with_paths(
     // The flock is acquired before the socket is bound: a second core
     // instance fails here before it can answer any client (DESIGN.md §6.2).
     let store = VaultStore::open(&data_dir)?;
-    let mut booted = Core::boot_with_mode(store, kdf_for_create, unlock_mode);
+    let mut booted =
+        Core::boot_with_mode(store, kdf_for_create, unlock_mode, paths::unlock_mode_path());
     // Test-only token TTL knob (same accepted boundary as KDF_PROFILE_ENV).
     if let Ok(ms) = std::env::var(TOKEN_TTL_ENV) {
         if let Ok(ms) = ms.parse::<u64>() {

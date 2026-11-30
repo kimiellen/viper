@@ -18,6 +18,27 @@ pub fn load_unlock_mode() -> UnlockMode {
     load_from(&paths::unlock_mode_path())
 }
 
+/// Write the unlock-mode config (DESIGN.md §7): exactly one token, 0600,
+/// creating the config directory when needed. Reached only through the
+/// verified `set-unlock-mode` request — never on boot (the core never
+/// self-modifies its configuration).
+pub fn write_unlock_mode(path: &Path, mode: UnlockMode) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let token = match mode {
+        UnlockMode::Manual => "manual\n",
+        UnlockMode::Login => "login\n",
+    };
+    std::fs::write(path, token)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn load_from(path: &Path) -> UnlockMode {
     match std::fs::read_to_string(path) {
         Ok(contents) => match contents.trim() {
@@ -73,6 +94,23 @@ mod tests {
         std::fs::write(&path, "fingerprint\n").unwrap();
         assert_eq!(load_from(&path), UnlockMode::Manual);
         std::fs::write(&path, "").unwrap();
+        assert_eq!(load_from(&path), UnlockMode::Manual);
+    }
+
+    #[test]
+    fn write_creates_the_directory_and_roundtrips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config/viper/unlock.mode");
+        write_unlock_mode(&path, UnlockMode::Login).unwrap();
+        assert_eq!(load_from(&path), UnlockMode::Login);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "login\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "unlock.mode must be 0600");
+        }
+        write_unlock_mode(&path, UnlockMode::Manual).unwrap();
         assert_eq!(load_from(&path), UnlockMode::Manual);
     }
 
