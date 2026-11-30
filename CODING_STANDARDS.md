@@ -15,3 +15,7 @@ reviewer agent 在 code-review 时执行的标准。机械性问题全部交给�
 
 - 测试哲学以 docs/specs/v1.md "Testing Decisions" 为准：只在两个批准 seam 上断言外部可观测行为，不探内部结构。
 - 断言失败信息要 actionable（打印实际输出/错误，而不是裸 `assert!(ok)`）。
+
+## 文档
+
+- 交付里程碑（版本状态变化、范围切分完成）必须同步权威文档头部的状态行（DESIGN.md 的"状态"、spec 的 Status 字段）——reviewer 在 code-review 时检查状态与实际进度是否一致。

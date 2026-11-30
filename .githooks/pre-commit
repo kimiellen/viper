@@ -9,3 +9,9 @@ export CARGO_HOME="${CARGO_HOME:-$ROOT/.cargo-home}"
 cd "$ROOT"
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# extension 测试同在门禁内（node_modules 未就绪时响亮跳过而不是静默放过）。
+if [ -d "$ROOT/extension/node_modules" ]; then
+  pnpm --dir "$ROOT/extension" test
+else
+  echo "pre-commit: extension/node_modules missing — vitest SKIPPED (pnpm --dir extension install)" >&2
+fi
