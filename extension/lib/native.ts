@@ -41,6 +41,8 @@ interface Waiter {
 export class NativeChannel implements MessageChannel {
   private waiters: Waiter[] = [];
   private queue: Promise<unknown> = Promise.resolve();
+  /** 稳态断开（shim 退出 / core 掉线）后置位：在途与后续调用快速失败。 */
+  private closed = false;
 
   private constructor(
     private readonly transport: FrameTransport,
@@ -53,6 +55,14 @@ export class NativeChannel implements MessageChannel {
       const waiter = this.waiters.shift();
       if (waiter) waiter.resolve(frame);
     };
+    // 稳态断开：拒绝全部在途调用（否则请求永远悬挂），后续调用经
+    // nextPacket 的 closed 检查快速失败；重连由上层在下一次请求时
+    // 发起（background ensureController 监听 port.onDisconnect）。
+    transport.onClose(() => {
+      this.closed = true;
+      const error = new Error('shim connection closed');
+      while (this.waiters.length) this.waiters.shift()!.reject(error);
+    });
   }
 
   /**
@@ -118,6 +128,11 @@ export class NativeChannel implements MessageChannel {
 
   private nextPacket(): Promise<Packet> {
     return new Promise((resolve, reject) => {
+      // 已断开的通道不再挂起新调用（与 onClose 的在途拒绝互补，无竞态窗口）。
+      if (this.closed) {
+        reject(new Error('shim connection closed'));
+        return;
+      }
       this.waiters.push({ resolve: resolve as (f: unknown) => void, reject });
     });
   }

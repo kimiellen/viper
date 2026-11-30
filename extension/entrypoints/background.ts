@@ -50,12 +50,22 @@ const gitStore: FlagStore = {
   },
 };
 
+/** 读取 chrome.runtime.lastError 将其标记为「已检查」。native host 退出
+ *  时 Chrome 在两条路径上置位而不读就会记 "Unchecked runtime.lastError:
+ *  Native host has exited"：① 向死端口 postMessage；② onDisconnect 事件
+ *  本身。断开语义的恢复不在这里（onClose → 在途调用失败 + 重建 controller）。 */
+function swallowLastError(): void {
+  void (globalThis as { chrome?: { runtime?: { lastError?: unknown } } }).chrome?.runtime
+    ?.lastError;
+}
+
 /** Frames over a native messaging port: already JSON objects. */
 class PortFrameTransport implements FrameTransport {
   constructor(private readonly port: Browser.runtime.Port) {}
 
   send(frame: unknown): void {
     this.port.postMessage(frame);
+    swallowLastError(); // 路径①：向已断开的 native 端口发消息
   }
 
   onFrame(callback: (frame: unknown) => void): void {
@@ -209,6 +219,12 @@ export default defineBackground(() => {
     if (!controllerPromise) {
       controllerPromise = (async () => {
         const port = browser.runtime.connectNative(NATIVE_HOST);
+        // shim 退出（core 重启/掉线、stdio 关闭）→ 作废 controller，
+        // 下一次请求重连（Chrome 会在 connectNative 时重新拉起 shim）。
+        port.onDisconnect.addListener(() => {
+          swallowLastError(); // 路径②：host 退出触发的 disconnect 事件本身
+          controllerPromise = null;
+        });
         const raw = await NativeChannel.connect(new PortFrameTransport(port));
         // 成功的 vault 写操作置位 dirty（commit 成功后由 wui 清除；打开
         // wui 时再按 sync-status porcelain 校准）。
