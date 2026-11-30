@@ -230,8 +230,8 @@ export default defineBackground(() => {
         // wui 时再按 sync-status porcelain 校准）。
         const channel = trackVaultWrites(raw, gitStore);
         const controller = new SessionController(new ViperClient(channel));
-        // v1 interim (replaced by system signals in v1.1): lock the vault
-        // when the screen locks.
+        // v1 interim auto-lock — gated to `manual` unlock mode (login
+        // mode's lock comes from system signals; see wireIdleLock, §7).
         wireIdleLock(browser.idle, controller);
         confirmWindows = new ConfirmWindowManager({
           client: new ViperClient(channel),

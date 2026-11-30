@@ -1701,6 +1701,13 @@ impl Core {
         }
     }
 
+    /// System-driven lock entry (DESIGN.md §7.2 logind `LockedHint`
+    /// watcher): identical semantics to the `lock` request — tokens and
+    /// 🔔 prompts are wiped, the key is zeroed.
+    pub fn lock_now(&mut self) {
+        let _ = self.lock();
+    }
+
     /// Export the whole vault as deliberately-unencrypted JSON (spec
     /// story 36, ADR-0001). Unlocked only: the core is the sole key
     /// holder, so only it can decrypt the `$enc` fields. Audited as

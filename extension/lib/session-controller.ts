@@ -165,14 +165,18 @@ export class SessionController {
 }
 
 /**
- * v1 interim auto-lock (spec story 7; replaced by system signals in
- * v1.1): when chrome.idle reports the system `locked` state, tell the
- * core to lock. Failures (core unreachable mid-suspend) are logged, never
- * thrown — the next state change retries.
+ * v1 interim auto-lock (spec story 7): when chrome.idle reports the
+ * system `locked` state, tell the core to lock. Gated by the unlock mode
+ * (DESIGN.md §7, v1.1): only `manual` mode uses this interim — `login`
+ * mode leaves locking to the system signals (logind `LockedHint` /
+ * macOS screen-lock notifications), which are authoritative there. The
+ * check happens at EVENT time, so a late-arriving first `status` (or a
+ * later mode switch) is always honored. Failures (core unreachable
+ * mid-suspend) are logged, never thrown — the next state change retries.
  */
 export function wireIdleLock(idle: IdleLike, controller: SessionController): void {
   idle.onStateChanged.addListener((newState) => {
-    if (newState === 'locked') {
+    if (newState === 'locked' && controller.unlockMode() === 'manual') {
       controller.lock().catch((e) => console.warn('viper: idle lock failed', e));
     }
   });

@@ -58,4 +58,33 @@ describe('idle lock', () => {
     await controller.whenIdle();
     expect(await client.status()).toEqual({ result: 'status', state: 'locked', unlock_mode: 'manual' });
   });
+
+  it('login mode: the chrome.idle interim is disabled (system signals rule)', async () => {
+    // DESIGN.md §7 (v1.1): in `login` mode, locking comes from logind /
+    // the macOS screen-lock notifications; the chrome.idle interim must
+    // NOT double-fire.
+    const core = new MockCore({ paired: true, vault: { password: 'pw' } });
+    core.setUnlockMode('login');
+    const client = new ViperClient(core.channel());
+    await client.unlock('pw');
+    const controller = new SessionController(client);
+    // The mode arrives with the first status probe (the background does
+    // exactly this); the gating check happens at idle-EVENT time.
+    await controller.refresh();
+    expect(controller.unlockMode()).toBe('login');
+    const { idle, fire } = fakeIdle();
+    wireIdleLock(idle, controller);
+
+    fire('locked');
+    await controller.whenIdle();
+    expect(await client.status()).toEqual({ result: 'status', state: 'unlocked', unlock_mode: 'login' });
+
+    // …and a later switch back to manual re-arms the interim.
+    core.setUnlockMode('manual');
+    await controller.refresh();
+    fire('locked');
+    await vi.waitFor(async () => {
+      expect(await client.status()).toEqual({ result: 'status', state: 'locked', unlock_mode: 'manual' });
+    });
+  });
 });

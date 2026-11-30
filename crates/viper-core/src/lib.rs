@@ -12,6 +12,7 @@ pub mod audit;
 pub mod clients;
 pub mod daemon;
 pub mod git;
+pub mod logind;
 pub mod mode;
 pub mod peers;
 pub mod state;

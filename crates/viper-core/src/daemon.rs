@@ -65,6 +65,14 @@ impl Shared {
         // (refuse the request with a protocol error upstream).
         self.core.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// System-driven lock (DESIGN.md §7.2 logind `LockedHint` watcher):
+    /// zero the keys and wake every queued waiter (§7.4) so it
+    /// re-evaluates against the locked vault.
+    pub fn lock_now(&self) {
+        self.lock_core().lock_now();
+        self.changed.notify_all();
+    }
 }
 
 /// Run the daemon until the process is killed. Returns only on startup
@@ -108,6 +116,13 @@ pub fn run_with_paths(
         }
     }
     let core = Arc::new(Shared::new(booted));
+
+    // Login mode (DESIGN.md §7.2): watch logind's LockedHint — screen
+    // lock zeroes the keys. Fail-open when no session is observable (the
+    // watcher warns loudly at boot).
+    if unlock_mode == viper_vault::wire::UnlockMode::Login {
+        crate::logind::spawn_locked_hint_watcher(Arc::clone(&core));
+    }
 
     // Iron rule 2 (spec story 29): after a failed write-through the core
     // keeps serving from memory; this loop retries the flush until the disk
