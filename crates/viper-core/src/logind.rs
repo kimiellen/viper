@@ -138,6 +138,9 @@ pub fn spawn_locked_hint_watcher(core: Arc<Shared>) {
                             // Rising edge (or freshly entering login mode
                             // with the screen already locked): zero the
                             // keys (DESIGN.md §7.2).
+                            eprintln!(
+                                "viper-core: screen locked (logind LockedHint); vault keys zeroed"
+                            );
                             core.lock_now();
                         }
                         prev_hint = Some(hint);
