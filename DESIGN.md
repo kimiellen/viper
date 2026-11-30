@@ -190,7 +190,7 @@ vault 顶层结构（序列化为单个 `vault.json`）：
 
 ## 7. 解锁与锁定模型
 
-**核心语义：解锁模式是 core 配置文件中的显式配置项。** `manual`（默认）= 扩展手工输入主密码；`login` = 跟随桌面会话（登录解锁、锁屏落锁）。**仅当主密码与桌面登录密码一致时，才允许切换到 `login` 模式**（配合 ADR-0001 的恢复合同）。
+**核心语义：解锁模式是 core 配置文件中的显式配置项。** `manual`（默认）= 扩展手工输入主密码；`login` = 跟随桌面会话（登录解锁、锁屏落锁）。**仅当主密码与桌面登录密码一致时，才允许切换到 `login` 模式**（配合 ADR-0001 的恢复合同）。切换由 `viper-cli unlock-mode login` 执行双重校验：core 派生所输密码的密钥与内存中当前密钥比对（vault 须已解锁），本地再走 login PAM 栈验证登录密码，两者皆过才写配置；core 启动只读配置不重复校验。切到 `login` 后扩展手动解锁保留为兜底（主密码 == 登录密码，手动输入同一密码依然可解锁）。
 
 ### 7.1 manual 模式（v1 默认）
 
@@ -200,12 +200,18 @@ vault 顶层结构（序列化为单个 `vault.json`）：
 
 ### 7.2 login 模式 — Linux（v1.1）
 
-- **解锁 = 登录时 PAM 直通**。自研 `pam_viper.so`（Rust，`pam-bindings`），参照 `pam_gnome_keyring` 模式挂入两个 PAM 栈：
-  - `/etc/pam.d/sddm`：auth 阶段捕获登录密码，模块内跨 auth→session 持有 authtok（无过渡文件），session 阶段发送给 viper-core 完成解锁。
-  - `/etc/pam.d/hyprlock`：锁屏后解屏同样走 PAM auth（用户身份），密码直接发给 core 重新解锁。
-- **落锁 = 锁屏时**。core 监听 D-Bus 上 `org.freedesktop.login1` session 的 `LockedHint` 属性变化，锁定即清零密钥。
-- **部署契约**：锁屏命令必须带 `loginctl lock-session`（部署脚本校验此配置，core 启动时观测不到 logind 会话则响亮警告）。落锁信号缺失时 fail-open（不落锁），属已知降级。
-- **派生失败 = 待恢复态**：PAM 捕获的密码派生不出正确密钥（登录密码已变更）时，core 进入明确的"待恢复"锁定态，响亮报错（扩展横幅 + cli 明确错误），绝不重试轰炸、绝不误初始化新库。恢复走 ADR-0001 的恢复合同。
+- **解锁 = 登录时 PAM 直通**。自研 `pam_viper.so`（Rust，`pam-bindings`），参照 `pam_gnome_keyring` 模式挂入 sddm 栈：
+  - `/etc/pam.d/sddm`：auth 阶段捕获登录密码，模块内跨 auth→session 持有 authtok（无过渡文件），session 阶段 setuid 到目标用户后发送给 viper-core 完成解锁。
+  - `/etc/pam.d/viper-lock`（专用栈，ADR-0005）：锁屏解屏（quickshell 锁屏的 `PamContext.config` 指向它）同样经 PAM auth 重新解锁。quickshell 的 PAM helper **只调 `pam_authenticate`**（无 setcred/session），栈内模块无法得知整体认证结果，因此用 jump 语法保证 `pam_viper` 仅在认证成功后执行：
+    ```
+    auth  [success=1 default=ignore]  pam_unix.so
+    auth  requisite                   pam_deny.so
+    auth  optional                   pam_viper.so
+    ```
+- **落锁 = 锁屏时**。core 监听 D-Bus 上 `org.freedesktop.login1` session 的 `LockedHint` 属性变化，锁定即清零密钥（login 模式下激活；manual 模式仍由 `chrome.idle` 过渡方案覆盖）。
+- **部署契约**：锁屏触发链必须带 `loginctl lock-session`（现实中由 hypridle 的 `on-timeout`/`before_sleep_cmd` 接线，`lock_cmd` 拉起锁屏；部署脚本校验此配置，core 启动时观测不到 logind 会话则响亮警告）。落锁信号缺失时 fail-open（不落锁），属已知降级。
+- **PAM 通道身份**：`pam_viper.so` 与 core 的 socket 通道使用专用身份私钥（`pam.identity`，见 §11.3），core 从其派生指纹（类 shim.identity 机制），配对时绑定 `session-unlock` 能力（§8）。锁屏路径以用户身份运行直接可读；sddm 路径以 root 运行，读后 setuid。
+- **派生失败 = 待恢复态**：PAM 捕获的密码派生不出正确密钥（登录密码已变更）时，core 进入明确的"待恢复"锁定态（纯内存态，core 重启回落普通 locked），响亮报错（扩展横幅 + cli 明确错误），绝不重试轰炸、绝不误初始化新库。仅 PAM 路径触发；扩展手动输错维持普通错误。恢复走 ADR-0001 的恢复合同或手动输入正确密码。
 - **跨 DM/WM 兼容性**：PAM 是所有显示管理器的通用层；`LockedHint` 是 logind 提供的 WM 无关观测点。
 
 ### 7.3 login 模式 — macOS（v1.1）
@@ -223,7 +229,7 @@ vault 顶层结构（序列化为单个 `vault.json`）：
 
 ## 8. 安全策略与审计
 
-- **能力矩阵（ADR-0003）**：`clients.json` 绑定「客户端指纹 → 能力等级」。shim 专属身份 = `full`（全量读写 + 管理操作）；cli 客户端 = `get-exposed`（仅能 `get` 按条目引用取 socketExposure 允许的记录，无 list/遍历）。
+- **能力矩阵（ADR-0003）**：`clients.json` 绑定「客户端指纹 → 能力等级」。shim 专属身份 = `full`（全量读写 + 管理操作）；cli 客户端 = `get-exposed`（仅能 `get` 按条目引用取 socketExposure 允许的记录，无 list/遍历）；v1.1 追加 `session-unlock`（仅 `status` + `unlock`，PAM 直通专用，绑定 `pam.identity` 派生指纹，见 §7.2）。
 - **三态开关（socketExposure）**：每 secret/ssh-key 记录独立策略，⛔（默认）/ 🔔 / ✅（按客户端指纹白名单）。书签管理界面的条目预览提供条目引用复制按钮，便于在外部程序/配置中使用。
 - **令牌**：授权通过后签发，绑定「客户端指纹 + 条目引用 + TTL」（默认 8h），vault 锁定即清空。
 - **审计日志**：每次 secret 读取记录（客户端指纹、条目引用、时间、结果），append-only 滚动截断（默认 1000 条）。
@@ -255,7 +261,7 @@ vault 顶层结构（序列化为单个 `vault.json`）：
 ### 11.1 范围切分
 
 - **v1**：`viper-vault` + `viper-core`（落盘/审计/能力矩阵/manual 解锁模式）+ `viper-cli`（get / native-shim / pairing approve）+ `vipper2viper` + chrome 扩展（管理页/填充/手动解锁/条目引用复制按钮/git 按钮/明文导出）。
-- **v1.1**：PAM 直通 + logind/macOS 锁屏监听 + macOS 钥匙串解锁（即 `login` 解锁模式），替换 v1 的 `chrome.idle` 过渡落锁。
+- **v1.1**：PAM 直通 + logind/macOS 锁屏监听 + macOS 钥匙串解锁（即 `login` 解锁模式）。Linux 批先行（§7.2），macOS 钥匙串（§7.3）随后；`login` 模式替换 `chrome.idle` 过渡落锁，`manual` 模式保留之。
 - **ssh-agent**：视自用优先级插入。
 
 ### 11.2 仓库结构（monorepo `viper`）
@@ -278,7 +284,7 @@ viper/
 | 内容 | 路径 |
 |---|---|
 | 可执行文件 | `~/.local/bin/`（viper-core、viper-cli、vipper2viper） |
-| 数据 | `$XDG_DATA_HOME/viper/`（默认 `~/.local/share/viper/`）：vault.json、.bak、audit.log、clients.json、git 仓库 |
+| 数据 | `$XDG_DATA_HOME/viper/`（默认 `~/.local/share/viper/`）：vault.json、.bak、audit.log、clients.json、git 仓库、pam.identity（v1.1，PAM 通道身份私钥，0600） |
 | 配置 | `$XDG_CONFIG_HOME/viper/`（默认 `~/.config/viper/`）：含 `unlock.mode`（`manual`\|`login`） |
 | 运行时 | `$XDG_RUNTIME_DIR/viper/`：socket、pid/lock（0700；macOS 无 XDG_RUNTIME_DIR，回退 `~/.local/run/viper/`） |
 | PAM 模块（v1.1） | `/usr/lib/security/pam_viper.so`（需 root 安装，部署脚本处理） |
@@ -286,7 +292,7 @@ viper/
 
 ### 11.4 部署脚本
 
-单一部署脚本完成：编译/复制二进制到 `~/.local/bin`、写入 systemd user unit（或 launchd plist）、注册 native messaging manifest、**提示用户执行首次 `viper-cli pairing approve`**；v1.1 追加：安装 PAM 模块并修改 `/etc/pam.d/sddm` 与 `/etc/pam.d/hyprlock`（root 步骤，明确提示）、校验 `loginctl lock-session` 配置。首次运行时引导用户做一次明文导出（ADR-0001 恢复合同的起点）。
+单一部署脚本完成：编译/复制二进制到 `~/.local/bin`、写入 systemd user unit（或 launchd plist）、注册 native messaging manifest、**提示用户执行首次 `viper-cli pairing approve`**；v1.1 追加（半自动，root 步骤用户亲手执行）：安装 `pam_viper.so` 到 `/usr/lib/security/`（幂等）、生成 `/etc/pam.d/sddm` 与专用 `/etc/pam.d/viper-lock` 的片段与插入指引、校验 hypridle 的 `loginctl lock-session` 接线、生成 `pam.identity` 并提示配对批准。首次运行时引导用户做一次明文导出（ADR-0001 恢复合同的起点）。
 
 ### 11.5 Rust 关键依赖
 
