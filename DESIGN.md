@@ -1,7 +1,7 @@
 # viper 设计文档
 
 > 版本：v0.2（设计定稿，第五轮质询修订）
-> 状态：待实现
+> 状态：v1 已实现并交付（docs/specs/v1.md 全部 user story）；v1.1（§7.2/§7.3 login 解锁模式）与 ssh-agent（§9）未动工。
 > 本文档是设计质询（grilling）的最终共识，作为后续所有开发会话的统一口径。
 > 术语以 [GLOSSARY.md](./GLOSSARY.md) 为唯一权威；关键取舍见 [docs/adr/](./docs/adr/)。
 >

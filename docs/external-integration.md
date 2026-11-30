@@ -56,7 +56,109 @@ viper-cli run [--wait N] -e VAR=<bookmark-id>/<record-name> [-e ...] -- <cmd> [a
 - 环境变量**自动遗传给所有子进程**；
 - 明文伴随进程终身，viper 锁定只闸住未来的取密，已注入的副本不可回收（DESIGN.md §13 已确认的边界）。
 
+## 进程内集成：viper-cli 作为稳定接口
+
+有插件/源码能力的应用（模式 1 的内化形态）在进程内 spawn `viper-cli get`：加密通道、配对、锁定排队全部由 cli 二进制完成，消费方只看到"进程进、字节出"。**这条路线与语言无关**——TS/Python/Go/Rust/C++ 的集成代码形状完全一致（见下节示例）。
+
+viper 承诺以下接口**稳定**（破坏其中任何一条 = breaking change，见 [ADR-0004](adr/0004-spawn-cli-stable-interface.md)）：
+
+1. **stdout 契约**：`get` 成功时 stdout = 密钥原文**逐字节**——不追加尾换行（PEM 私钥本身以换行结尾，追加会让两者无法区分）；多行密钥完整保真。消费方应**读全部字节**，不要按行读。
+2. **exit code 语义**：`0` 成功；`1` 取密/运行失败（未配对、⛔ 拒绝、--wait 超时、core 不可达等）；`2` 用法错误（参数形状，任何网络 I/O 之前）；`run` 的目标命令不存在 = `127`；`run` 子进程退出状态原样透传。
+3. **`VIPER_CLIENT_NAME`**：spawn 时设置此环境变量（如 `dsh`），该次连接在配对列表与审计日志中以该名显示。不设置时默认 `viper-cli`。
+4. **锁定排队与 `--wait`**：vault 锁定或 🔔 待决时取密请求挂起排队，解锁/批准后自动继续；`--wait N` 给单次取密加 N 秒超时（超时 = exit 1），省略 = 无限等。
+
+明确**不**承诺（内部实现，随时可变，请勿依赖）：
+
+- UDS socket 路径之外的 wire 协议：帧格式、握手时序、加密参数（外部应用**不允许**直连 socket，能力矩阵外无此通道）；
+- stderr 文案（人类可读，不供机器解析；判断结果用 exit code）。
+
+注意 shell 场景的对应关系：`$(viper-cli get …)` 命令替换会剥掉**全部**尾换行（适合单行密码，不适合多行密钥）；多行密钥请用模式 2 的 `<(...)`（fd 字节流完整）或本节示例的 spawn 读法。
+
+## 各语言 spawn 示例
+
+统一演示同一场景：spawn `viper-cli get <条目引用>`、设 `VIPER_CLIENT_NAME`、读全部 stdout 字节、按 exit code 分支。每段可直接抄；可运行版本见 [examples/spawn/](../examples/spawn/)。
+
+**TypeScript / Node**（≥18，ESM）：
+
+```ts
+import { spawnSync } from 'node:child_process';
+
+const r = spawnSync('viper-cli', ['get', REF], {
+  env: { ...process.env, VIPER_CLIENT_NAME: 'my-app' },
+  encoding: 'buffer',
+});
+if (r.status !== 0) throw new Error(`viper-cli get failed (${r.status}): ${r.stderr}`);
+const secret: Buffer = r.stdout; // 密钥原文逐字节（多行保真，无尾换行）
+```
+
+**Python**（≥3.9）：
+
+```python
+import os, subprocess
+
+r = subprocess.run(["viper-cli", "get", REF],
+                   env={**os.environ, "VIPER_CLIENT_NAME": "my-app"},
+                   capture_output=True)
+if r.returncode != 0:
+    raise RuntimeError(f"viper-cli get failed ({r.returncode}): {r.stderr.decode()}")
+secret: bytes = r.stdout  # 密钥原文逐字节（多行保真，无尾换行）
+```
+
+**Go**：
+
+```go
+cmd := exec.Command("viper-cli", "get", ref)
+cmd.Env = append(os.Environ(), "VIPER_CLIENT_NAME=my-app")
+var stdout, stderr bytes.Buffer
+cmd.Stdout, cmd.Stderr = &stdout, &stderr
+if err := cmd.Run(); err != nil {
+    // ExitError.ExitCode(): 1=取密失败 2=用法错误；stderr 有人类可读原因
+    return fmt.Errorf("viper-cli get: %w: %s", err, stderr.String())
+}
+secret := stdout.Bytes() // 密钥原文逐字节（多行保真，无尾换行）
+```
+
+**Rust**：
+
+```rust
+let out = std::process::Command::new("viper-cli")
+    .args(["get", REF])
+    .env("VIPER_CLIENT_NAME", "my-app")
+    .output()?;
+if !out.status.success() {
+    // code: Some(1)=取密失败 Some(2)=用法错误；stderr 有人类可读原因
+    return Err(format!("viper-cli get: {}", String::from_utf8_lossy(&out.stderr)).into());
+}
+let secret: Vec<u8> = out.stdout; // 密钥原文逐字节（多行保真，无尾换行）
+```
+
+**C++**（POSIX：fork + exec + pipe，不经 shell）：
+
+```cpp
+std::string get_secret(const char* ref) {   // <unistd.h> <sys/wait.h> <string> <stdexcept>
+    int fds[2];
+    if (pipe(fds) != 0) throw std::runtime_error("pipe");
+    pid_t pid = fork();
+    if (pid == 0) {                         // 子进程：stdout → pipe
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]); close(fds[1]);
+        setenv("VIPER_CLIENT_NAME", "my-app", 1);
+        execlp("viper-cli", "viper-cli", "get", ref, (char*)nullptr);
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string secret; char buf[4096]; ssize_t n;
+    while ((n = read(fds[0], buf, sizeof buf)) > 0) secret.append(buf, n);
+    close(fds[0]);
+    int status; waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        throw std::runtime_error("viper-cli get failed");
+    return secret;                          // 密钥原文逐字节（多行保真）
+}
+```
+
 ## dsh 集成注意
 
-- **refs 优先级高于环境变量**：`~/.dsh/.credentials.yaml` 的 `refs.<NAME>` 是存储值，先于启动环境生效。`viper-cli run -e <NAME>=… -- dsh` 只有在 refs 中没有同名条目时才生效；必须先 unset（或删掉该行）再启动。能接受插件时仍以模式 1（CredentialProvider 插件）为长期方案。
+- **CredentialProvider 插件（模式 1 内化）**：插件内 spawn `viper-cli get <ref>` 并设 `VIPER_CLIENT_NAME=dsh`，密钥只进 dsh 进程内存——这是长期方案，对接契约见上节「进程内集成」。
+- **refs 优先级高于环境变量**：`~/.dsh/.credentials.yaml` 的 `refs.<NAME>` 是存储值，先于启动环境生效。`viper-cli run -e <NAME>=… -- dsh` 只有在 refs 中没有同名条目时才生效；必须先 unset（或删掉该行）再启动。
 - **登录自启动**：vipper 时代需要包一层"反复 get 直到成功"的轮询循环；viper 的锁定排队语义已将其取代——直接 `viper-cli run --wait 300 -e … -- <cmd>`，等待期间只产生一条排队请求，解锁后自动继续。

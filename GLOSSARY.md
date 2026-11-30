@@ -45,6 +45,9 @@ _Avoid_: 条目路径（初稿用语，基于可变 title，已废弃）
 **消费模式**:
 本地软件从 viper 取密的三种形态，按安全优先排序：① 密码命令（`viper-cli get` 写 stdout）② fd/进程替换注入 ③ `viper-cli run` env 注入。用法与代价见 docs/external-integration.md。
 
+**稳定接口**:
+`viper-cli` 对外承诺不破坏的命令行契约：`get` 的 stdout 逐字节输出、exit code 语义（0/1/2/127）、`VIPER_CLIENT_NAME` 显示名、锁定排队与 `--wait` 语义。外部应用（含进程内 spawn 集成）只依赖稳定接口；wire 协议是内部实现，不对外承诺。见 docs/adr/0004。
+
 ### 安全
 
 **配对（pairing）**:
