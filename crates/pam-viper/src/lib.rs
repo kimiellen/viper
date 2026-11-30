@@ -101,6 +101,10 @@ pub fn deliver_unlock(password: &Zeroizing<String>, uid: u32, gid: u32, home: &P
 /// under the `pam_viper` ident instead.
 #[cfg(target_os = "linux")]
 fn log(message: &str) {
+    // Prefix with the module ident: syslog derives its own ident from the
+    // CALLING process (quickshell's pam helper), so `journalctl | grep
+    // pam_viper` only works if the text itself carries it.
+    let message = format!("pam_viper: {message}");
     if let Ok(c) = std::ffi::CString::new(message) {
         // SAFETY: "%s" is a valid NUL-terminated format string and the
         // single argument is a live NUL-terminated C string.
