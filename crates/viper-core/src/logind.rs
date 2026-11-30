@@ -13,6 +13,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use viper_vault::wire::UnlockMode;
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedObjectPath;
 
@@ -66,24 +67,47 @@ pub fn spawn_locked_hint_watcher(core: Arc<Shared>) {
     std::thread::spawn(move || {
         // SAFETY: getuid has no failure mode.
         let uid = unsafe { libc::getuid() };
-        let conn = match Connection::system() {
-            Ok(conn) => conn,
-            Err(e) => {
-                eprintln!(
-                    "viper-core: login mode is configured but the D-Bus system bus is \
-                     unreachable ({e}); screen-lock auto-lock is DISABLED (fail-open, \
-                     DESIGN.md §13) — manual locking still works"
-                );
-                return;
-            }
-        };
+        let mut conn: Option<Connection> = None;
+        let mut bus_failure_reported = false;
         let mut session_path: Option<String> = None;
         let mut reported_missing = false;
-        let mut was_locked_hint = false;
-        let mut first_poll = true;
+        // `None` = we just entered login mode: the next poll is a fresh
+        // episode (a screen already locked at that moment must lock).
+        let mut prev_hint: Option<bool> = None;
         loop {
+            // The mode is read EVERY poll: `set-unlock-mode` takes effect
+            // without a core restart, and manual mode simply never acts on
+            // the signal (chrome.idle owns that mode, DESIGN.md §7.1).
+            let mode = core.unlock_mode();
+            if mode != UnlockMode::Login {
+                session_path = None;
+                reported_missing = false;
+                prev_hint = None;
+                std::thread::sleep(poll);
+                continue;
+            }
+            if conn.is_none() {
+                match Connection::system() {
+                    Ok(c) => conn = Some(c),
+                    Err(e) => {
+                        if !bus_failure_reported {
+                            eprintln!(
+                                "viper-core: login mode is configured but the D-Bus system bus \
+                                 is unreachable ({e}); screen-lock auto-lock is DISABLED \
+                                 (fail-open, DESIGN.md §13) — manual locking still works"
+                            );
+                            bus_failure_reported = true;
+                        }
+                        std::thread::sleep(poll);
+                        continue;
+                    }
+                }
+            }
+            let Some(conn) = conn.as_ref() else {
+                unreachable!("connection established above");
+            };
             if session_path.is_none() {
-                session_path = fetch_sessions(&conn, uid)
+                session_path = fetch_sessions(conn, uid)
                     .ok()
                     .and_then(|sessions| {
                         select_desktop_session(&sessions, uid).map(|s| s.path.clone())
@@ -108,25 +132,34 @@ pub fn spawn_locked_hint_watcher(core: Arc<Shared>) {
                 }
             }
             if let Some(path) = session_path.clone() {
-                match locked_hint(&conn, &path) {
-                    Ok(true) if first_poll || !was_locked_hint => {
-                        // Rising edge (or boot into an already-locked
-                        // screen): zero the keys (DESIGN.md §7.2).
-                        core.lock_now();
-                        was_locked_hint = true;
+                match locked_hint(conn, &path) {
+                    Ok(hint) => {
+                        if should_lock(mode, hint, prev_hint) {
+                            // Rising edge (or freshly entering login mode
+                            // with the screen already locked): zero the
+                            // keys (DESIGN.md §7.2).
+                            core.lock_now();
+                        }
+                        prev_hint = Some(hint);
                     }
-                    Ok(hint) => was_locked_hint = hint,
                     Err(_) => {
                         // The session object vanished (re-login); resolve
                         // again on the next poll.
                         session_path = None;
                     }
                 }
-                first_poll = false;
             }
             std::thread::sleep(poll);
         }
     });
+}
+
+/// Pure decision seam: with `prev` = the previous poll's LockedHint
+/// (`None` right after entering login mode), should this poll lock?
+/// Only `login` mode ever acts (DESIGN.md §7); a rising edge, the first
+/// poll of an episode, or a screen already locked at that moment locks.
+fn should_lock(mode: UnlockMode, hint: bool, prev: Option<bool>) -> bool {
+    mode == UnlockMode::Login && hint && prev != Some(true)
 }
 
 /// `ListSessions` → per-candidate `Type`/`State` properties, restricted
@@ -221,6 +254,18 @@ mod tests {
         // Screen-off transition: no session reports `active` yet.
         let sessions = [session("/s/_1", 1000, "wayland", "online")];
         assert!(select_desktop_session(&sessions, 1000).is_some());
+    }
+
+    #[test]
+    fn should_lock_only_in_login_mode_on_a_rising_edge() {
+        assert!(!should_lock(UnlockMode::Manual, true, None));
+        assert!(!should_lock(UnlockMode::Manual, true, Some(false)));
+        // Entering login mode with the screen already locked: lock.
+        assert!(should_lock(UnlockMode::Login, true, None));
+        // Rising edge locks; a steady locked screen does not re-lock.
+        assert!(should_lock(UnlockMode::Login, true, Some(false)));
+        assert!(!should_lock(UnlockMode::Login, true, Some(true)));
+        assert!(!should_lock(UnlockMode::Login, false, Some(true)));
     }
 
     #[test]

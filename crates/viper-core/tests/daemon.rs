@@ -396,6 +396,7 @@ fn vault_survives_core_restart() {
     let reference = {
         let mut child = Command::new(env!("CARGO_BIN_EXE_viper-core"))
             .env("XDG_DATA_HOME", &data_dir)
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("VIPER_KDF_PROFILE", "testing")
             .stdout(Stdio::null())
@@ -433,6 +434,7 @@ fn vault_survives_core_restart() {
     std::fs::remove_file(&socket).ok(); // stale socket from the killed core
     let mut child = Command::new(env!("CARGO_BIN_EXE_viper-core"))
         .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("VIPER_KDF_PROFILE", "testing")
         .stdout(Stdio::null())

@@ -73,6 +73,12 @@ impl Shared {
         self.lock_core().lock_now();
         self.changed.notify_all();
     }
+
+    /// The CURRENT unlock mode — read by the logind watcher on every poll,
+    /// so a `set-unlock-mode` switch takes effect without a restart.
+    pub fn unlock_mode(&self) -> viper_vault::wire::UnlockMode {
+        self.lock_core().unlock_mode()
+    }
 }
 
 /// Run the daemon until the process is killed. Returns only on startup
@@ -118,12 +124,12 @@ pub fn run_with_paths(
     }
     let core = Arc::new(Shared::new(booted));
 
-    // Login mode (DESIGN.md §7.2): watch logind's LockedHint — screen
-    // lock zeroes the keys. Fail-open when no session is observable (the
-    // watcher warns loudly at boot).
-    if unlock_mode == viper_vault::wire::UnlockMode::Login {
-        crate::logind::spawn_locked_hint_watcher(Arc::clone(&core));
-    }
+    // logind `LockedHint` watcher (DESIGN.md §7.2): spawned unconditionally
+    // — it reads the CURRENT unlock mode on every poll, so switching modes
+    // via `set-unlock-mode` takes effect immediately (and manual mode never
+    // acts on the signal; chrome.idle owns that mode). Fail-open when no
+    // session is observable (warned loudly whenever login mode is active).
+    crate::logind::spawn_locked_hint_watcher(Arc::clone(&core));
 
     // Iron rule 2 (spec story 29): after a failed write-through the core
     // keeps serving from memory; this loop retries the flush until the disk

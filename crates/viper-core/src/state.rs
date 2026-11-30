@@ -170,7 +170,8 @@ pub struct Core {
     /// accepted boundary as `VIPER_KDF_PROFILE`).
     token_ttl_ms: u64,
     /// The configured unlock mode (DESIGN.md §7, GLOSSARY 解锁模式),
-    /// loaded once at boot from `unlock.mode` and reported in `status`.
+    /// loaded once at boot from `unlock.mode`, updated by
+    /// `set-unlock-mode`, reported in `status`.
     unlock_mode: UnlockMode,
     /// The config file `set-unlock-mode` writes (DESIGN.md §7/§11.3).
     unlock_mode_path: std::path::PathBuf,
@@ -287,6 +288,12 @@ impl Core {
                 false
             }
         }
+    }
+
+    /// The current unlock mode (DESIGN.md §7) — read by the logind
+    /// watcher on every poll so a mode switch takes effect immediately.
+    pub fn unlock_mode(&self) -> UnlockMode {
+        self.unlock_mode
     }
 
     /// Current state for [`Response::Status`].

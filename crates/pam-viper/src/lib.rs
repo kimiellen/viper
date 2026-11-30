@@ -91,8 +91,32 @@ pub fn identity_path_for(home: &Path) -> PathBuf {
 /// is `optional` in every stack and must never fail a login.
 pub fn deliver_unlock(password: &Zeroizing<String>, uid: u32, gid: u32, home: &Path) {
     if let Err(e) = try_deliver(password, uid, gid, home) {
-        eprintln!("pam_viper: unlock delivery failed: {e}");
+        log(&format!("unlock delivery failed: {e}"));
     }
+}
+
+/// Diagnostic logging. The PAM helper that loads this module (quickshell's
+/// pam subprocess) often DISCARDS the module's stderr — the journal would
+/// show nothing — so messages go to syslog (journald captures /dev/log)
+/// under the `pam_viper` ident instead.
+#[cfg(target_os = "linux")]
+fn log(message: &str) {
+    if let Ok(c) = std::ffi::CString::new(message) {
+        // SAFETY: "%s" is a valid NUL-terminated format string and the
+        // single argument is a live NUL-terminated C string.
+        unsafe {
+            libc::syslog(
+                libc::LOG_AUTHPRIV | libc::LOG_INFO,
+                c"%s".as_ptr(),
+                c.as_ptr(),
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn log(message: &str) {
+    eprintln!("pam_viper: {message}");
 }
 
 /// Privilege handling (DESIGN.md §7.2): in the sddm context the module
@@ -176,11 +200,11 @@ fn deliver_as_user(
     let response: Response = serde_json::from_slice(&plaintext)?;
     match response {
         Response::Ok => {
-            eprintln!("pam_viper: vault unlocked (login pass-through)");
+            log("vault unlocked (login pass-through)");
             Ok(())
         }
         Response::Error { code, message } => {
-            eprintln!("pam_viper: core rejected unlock ({code:?}): {message}");
+            log(&format!("core rejected unlock ({code:?}): {message}"));
             Ok(())
         }
         other => Err(format!("unexpected core response: {other:?}").into()),

@@ -13,7 +13,7 @@ use pam::module::{PamHandle, PamHooks};
 use pam::pam_hooks;
 use zeroize::Zeroizing;
 
-use crate::{deliver_unlock, delivery_mode, DeliveryMode};
+use crate::{deliver_unlock, delivery_mode, log, DeliveryMode};
 
 /// The module-data key holding the authtok across auth → session (the
 /// sddm stack; no staging file, §7.2).
@@ -30,6 +30,7 @@ impl PamHooks for PamViper {
     fn sm_authenticate(pamh: &mut PamHandle, args: Vec<&CStr>, _flags: PamFlag) -> PamResultCode {
         let mode = delivery_mode(&args);
         let Some(password) = capture_password(pamh) else {
+            log("could not capture the login password (no AUTHTOK and the conversation failed)");
             return PamResultCode::PAM_AUTHINFO_UNAVAIL;
         };
         match mode {
