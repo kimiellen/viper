@@ -344,6 +344,12 @@ let statusFilter: 'active' | 'archived' = 'active';
 let query = '';
 const selTags = new Set<string>();
 const selLinks = new Set<string>();
+/** 关窗重开恢复过滤选择；会话结束由浏览器自动清空。 */
+const UI_STATE_KEY = 'ui:wuiFilters';
+interface WuiFilterState {
+  tags: string[];
+  links: string[];
+}
 let selectedId: string | null = null;
 let filtered: ListBookmark[] = [];
 let mainReady = false;
@@ -374,9 +380,10 @@ function globalLinks(): LinkedInfo[] {
 
 // ---------- 过滤与结果表 ----------
 
+/** 同一维度多选取 OR；TAGS 与 LINS 两个维度之间仍取 AND。 */
 const matchTagLinkFilters = (b: ListBookmark): boolean =>
-  [...selTags].every((x) => b.tags.some((tag) => tag.id === x)) &&
-  [...selLinks].every((x) => b.linked_infos.some((l) => l.id === x));
+  (selTags.size === 0 || b.tags.some((tag) => selTags.has(tag.id))) &&
+  (selLinks.size === 0 || b.linked_infos.some((l) => selLinks.has(l.id)));
 
 function applyFilters(): ListBookmark[] {
   return filterBookmarks(all, query).filter((b) => b.status === statusFilter && matchTagLinkFilters(b));
@@ -2054,16 +2061,40 @@ function renderPromptBanner(): void {
 
 // ---------- 过滤下拉 ----------
 
+/** 先恢复原始 id；首批元数据到达后由 renderFilterPops 剔除已删除项。 */
+async function loadFilterState(): Promise<void> {
+  const saved = (await browser.storage.session.get(UI_STATE_KEY))[UI_STATE_KEY] as
+    | Partial<WuiFilterState>
+    | undefined;
+  selTags.clear();
+  selLinks.clear();
+  for (const id of saved?.tags ?? []) if (typeof id === 'string') selTags.add(id);
+  for (const id of saved?.links ?? []) if (typeof id === 'string') selLinks.add(id);
+}
+
+function saveFilterState(): void {
+  void browser.storage.session.set({
+    [UI_STATE_KEY]: { tags: [...selTags], links: [...selLinks] } satisfies WuiFilterState,
+  });
+}
+
 function renderFilterPops(): void {
   /** 勾选变化：两个视图的结果都刷新（共享 selTags/selLinks） */
   const onChange = () => {
+    saveFilterState();
     renderResults();
     void renderDetail();
     renderGpResults();
   };
+  let pruned = false;
   const tags = globalTags();
   // 剔除已失效的过滤选择
-  for (const id of [...selTags]) if (!tags.some((x) => x.id === id)) selTags.delete(id);
+  for (const id of [...selTags]) {
+    if (!tags.some((x) => x.id === id)) {
+      selTags.delete(id);
+      pruned = true;
+    }
+  }
   for (const pop of [$('#tag-filter-pop'), $('#gp-tag-filter-pop')]) {
     pop.innerHTML = '';
     if (tags.length === 0) pop.append(el('div', 'none', t('empty')));
@@ -2082,7 +2113,12 @@ function renderFilterPops(): void {
     }
   }
   const links = globalLinks();
-  for (const id of [...selLinks]) if (!links.some((x) => x.id === id)) selLinks.delete(id);
+  for (const id of [...selLinks]) {
+    if (!links.some((x) => x.id === id)) {
+      selLinks.delete(id);
+      pruned = true;
+    }
+  }
   for (const pop of [$('#link-filter-pop'), $('#gp-link-filter-pop')]) {
     pop.innerHTML = '';
     if (links.length === 0) pop.append(el('div', 'none', t('empty')));
@@ -2100,6 +2136,7 @@ function renderFilterPops(): void {
       pop.append(label);
     }
   }
+  if (pruned) saveFilterState();
 }
 
 // ---------- 打开书签（回车 → 新标签页打开 URL；多 URL 进二级菜单） ----------
@@ -2137,13 +2174,31 @@ function moveSubmenu(delta: number): void {
   );
 }
 
+/** 使用信号同时驱动两个结果视图重排；core 拒绝 touch 时仍保留本次页面内的使用顺序。 */
+function touchEntry(bookmarkId: string): void {
+  void client.touch(bookmarkId).catch(() => {});
+  const bookmark = all.find((item) => item.bookmark_id === bookmarkId);
+  if (!bookmark) return;
+  bookmark.last_used_at = Date.now();
+  renderResults();
+  renderGpResults();
+  if (router.view === 'bookmarks') void renderDetail();
+}
+
+/** 打开书签条目：先刷新 lastUsedAt（protocol touch：opened in the browser），再开标签。 */
+function openEntry(entry: ListBookmark, url: string): void {
+  touchEntry(entry.bookmark_id);
+  openUrl(url);
+}
+
 function openSelected(): void {
   const entry = filtered.find((e) => e.bookmark_id === selectedId);
   if (!entry) return;
   if (entry.urls.length <= 1) {
-    openUrl(entry.urls[0]?.url ?? 'about:blank');
+    openEntry(entry, entry.urls[0]?.url ?? 'about:blank');
   } else {
-    showSubmenu(entry, (url) => openUrl(url));
+    // 多 URL 进二级菜单：选中某个 URL 真正打开时才 touch
+    showSubmenu(entry, (url) => openEntry(entry, url));
   }
 }
 
@@ -2457,13 +2512,7 @@ async function appendEntry(input: { url: string; title: string }, bookmarkId?: s
     entries.push(entry);
   });
   pushGroupOp('add', entry.id);
-  if (bookmarkId) {
-    // 用法信号：刷新 lastUsedAt（锁定态 core 拒绝 → 忽略；组操作仍成立）
-    void client.touch(bookmarkId).catch(() => {});
-    const b = all.find((x) => x.bookmark_id === bookmarkId);
-    if (b) b.last_used_at = Date.now();
-    renderGpResults();
-  }
+  if (bookmarkId) touchEntry(bookmarkId);
 }
 
 // ---- +add tab：二选一菜单（手动输入 / 抓取当前标签页） ----
@@ -3531,5 +3580,7 @@ renderFilterPops();
 renderResults();
 renderSettings();
 mainReady = true;
+// 空元数据的首帧渲染已完成，再恢复选择；有效 id 在首批 list 到达时校验。
+await loadFilterState();
 void model.init();
 openGitOnStartup();
