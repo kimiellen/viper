@@ -128,7 +128,8 @@ pub enum Request {
     },
     /// Replace a bookmark's metadata (title/remarks/tags/linkedInfos/urls)
     /// in full. Title uniqueness is re-checked excluding the bookmark
-    /// itself. Records, accounts and status are untouched.
+    /// itself. Records, accounts and status are untouched. A successful
+    /// edit advances both `updatedAt` and `lastUsedAt` (GLOSSARY).
     UpdateBookmark {
         bookmark_id: String,
         title: String,

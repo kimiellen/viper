@@ -903,7 +903,11 @@ impl Core {
         bookmark.tags = tag_ids;
         bookmark.linked_infos = info_ids;
         bookmark.urls = urls.to_vec();
-        bookmark.updated_at = now_ms();
+        let now = now_ms();
+        bookmark.updated_at = now;
+        // Editing is also a use (GLOSSARY lastUsedAt): wui lists and
+        // 自动归档 must observe the same write-through timestamp.
+        bookmark.last_used_at = now;
         match self.write_through() {
             Some(response) => response,
             None => Response::Ok,
@@ -3920,7 +3924,7 @@ mod tests {
     }
 
     #[test]
-    fn update_bookmark_replaces_metadata_and_can_rename_onto_itself() {
+    fn update_bookmark_replaces_metadata_and_refreshes_usage() {
         let (mut core, _dir, fp) = core_with_full_client();
         core.handle(&Request::Create {
             master_password: "pw".into(),
@@ -3929,6 +3933,10 @@ mod tests {
         else {
             panic!("create failed")
         };
+        let before = list_bookmarks(&mut core, &fp);
+        let used_before = before[0].last_used_at;
+        let updated_before = before[0].updated_at;
+        std::thread::sleep(std::time::Duration::from_millis(5));
         // Renaming onto its own current title is fine (excluded from the
         // uniqueness check).
         assert_eq!(
@@ -3953,6 +3961,14 @@ mod tests {
         assert_eq!(bookmarks[0].remarks, "updated");
         assert_eq!(bookmarks[0].urls.len(), 1);
         assert_eq!(bookmarks[0].urls[0].match_, viper_vault::model::MatchRule::Prefix);
+        assert!(
+            bookmarks[0].last_used_at > used_before,
+            "editing a bookmark is a use and must advance last_used_at"
+        );
+        assert!(
+            bookmarks[0].updated_at > updated_before,
+            "editing a bookmark must advance updated_at"
+        );
 
         // Updating a nonexistent bookmark is not-found.
         assert!(matches!(

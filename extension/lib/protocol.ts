@@ -102,6 +102,7 @@ export type Request =
       linked_infos?: LinkedInfoInput[];
       urls?: UrlRule[];
     }
+  /** Successful edits advance both `updatedAt` and `lastUsedAt` (GLOSSARY). */
   | {
       op: 'update-bookmark';
       bookmark_id: string;

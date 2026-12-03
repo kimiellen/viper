@@ -657,6 +657,7 @@ export class MockCore {
         bookmark.linked_infos = this.resolveLinkedInfos(request.linked_infos ?? []);
         bookmark.urls = (request.urls ?? []).map((u) => ({ ...u }));
         bookmark.updated_at = ++this.now;
+        bookmark.last_used_at = this.now;
         return { result: 'ok' };
       }
       case 'set-bookmark-status': {
