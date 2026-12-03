@@ -4,11 +4,11 @@ import { matchingBookmarks } from './url-match';
 
 /**
  * Save interception (spec stories 13, 17; ticket 08), DOM-free: a captured
- * login-form submit is confirmed with the user and written through the
- * core's automatic path — the core dedups clashing titles with numeric
- * suffixes, so capture never blocks on naming. All writes go through the
- * core protocol (no extension-local persistence); a locked vault writes
- * nothing and yields unlock guidance instead.
+ * login-form submit creates a missing bookmark or account through the core's
+ * automatic path after confirmation — the core dedups clashing titles with
+ * numeric suffixes, so capture never blocks on naming. Existing accounts are
+ * left untouched. All writes go through the core protocol (no extension-local
+ * persistence); a locked vault writes nothing and yields unlock guidance instead.
  */
 
 /** A login form submission as the content script captured it. */
@@ -23,13 +23,15 @@ export interface SavePrompt {
   /** The title the new bookmark will get (or the existing one). */
   title: string;
   username: string;
-  /** True when attaching to a bookmark that already matches the page. */
-  existing: boolean;
+  /** Create a bookmark or append the missing username to a matched bookmark. */
+  action: 'Save' | 'Add account';
 }
 
 export type SaveInterceptionOutcome =
   /** Written: the core's bookmark id + effective (possibly deduped) title. */
-  | { kind: 'saved'; bookmarkId: string; title: string; username: string; updated: boolean }
+  | { kind: 'saved'; bookmarkId: string; title: string; username: string }
+  /** The matched bookmark already has this username; never update it here. */
+  | { kind: 'existing-account' }
   /** The user dismissed the prompt; nothing was sent to the core. */
   | { kind: 'declined' }
   /** Locked vault: no prompt, no write attempt — guide the user to unlock. */
@@ -55,10 +57,10 @@ export function defaultMatchRule(_pageUrl: string): MatchRule {
 
 /**
  * The interception flow: validate → locked check (writes only while
- * unlocked) → prompt → save via the core's automatic path. When a
- * bookmark's URL rule already matches the page, the login attaches to it
- * (a repeated username updates its password in place); otherwise a new
- * bookmark is created with a host rule for the page.
+ * unlocked) → prompt → save via the core's automatic path. A URL match
+ * whose accounts already include the submitted username is a silent no-op;
+ * password updates belong to the management UI. A match without that
+ * username offers Add account; no match offers Save for a new bookmark.
  */
 export async function interceptLogin(
   client: Pick<ViperClient, 'status' | 'list' | 'saveLogin'>,
@@ -77,19 +79,25 @@ export async function interceptLogin(
   }
   if (isError(status)) return { kind: 'error', message: status.message };
 
-  // Attach to an already-matching bookmark when there is one.
+  // Attach a missing username to the best matching bookmark. An existing
+  // username is never updated by login interception, even if its password differs.
   let bookmarkId: string | undefined;
   let title = defaultTitle(capture.pageUrl);
   const list = await client.list();
   if (list.result === 'list') {
     const [match] = matchingBookmarks(list.bookmarks, capture.pageUrl);
+    if (match?.accounts.includes(capture.username)) return { kind: 'existing-account' };
     if (match) {
       bookmarkId = match.bookmark_id;
       title = match.title;
     }
   }
 
-  const accepted = await confirm({ title, username: capture.username, existing: !!bookmarkId });
+  const accepted = await confirm({
+    title,
+    username: capture.username,
+    action: bookmarkId === undefined ? 'Save' : 'Add account',
+  });
   if (!accepted) return { kind: 'declined' };
 
   const response = await client.saveLogin({
@@ -105,7 +113,6 @@ export async function interceptLogin(
       bookmarkId: response.bookmark_id,
       title: response.title,
       username: response.username,
-      updated: response.updated,
     };
   }
   if (isError(response) && response.code === 'locked') {

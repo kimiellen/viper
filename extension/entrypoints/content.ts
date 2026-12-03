@@ -167,20 +167,19 @@ export default defineContentScript({
         };
         void interceptLogin(client, capture, (prompt) => {
           return new Promise<boolean>((resolve) => {
-            const action = prompt.existing ? 'Update' : 'Save';
-            showBanner(`viper: ${action} login “${prompt.username}” for ${prompt.title}?`, [
-              { label: action, onClick: () => resolve(true) },
+            const message =
+              prompt.action === 'Add account'
+                ? `viper: Add account “${prompt.username}” to ${prompt.title}?`
+                : `viper: Save login “${prompt.username}” for ${prompt.title}?`;
+            showBanner(message, [
+              { label: prompt.action, onClick: () => resolve(true) },
               { label: 'Not now', onClick: () => resolve(false) },
             ]);
           });
         }).then((outcome) => {
           switch (outcome.kind) {
             case 'saved':
-              showBanner(
-                outcome.updated
-                  ? `viper: updated “${outcome.username}” in ${outcome.title}.`
-                  : `viper: saved “${outcome.username}” to ${outcome.title}.`,
-              );
+              showBanner(`viper: saved “${outcome.username}” to ${outcome.title}.`);
               break;
             case 'locked':
               showBanner(`viper: vault is locked — unlock to save this login. ${UNLOCK_GUIDANCE}`);
@@ -188,6 +187,7 @@ export default defineContentScript({
             case 'error':
               showBanner(`viper: could not save the login: ${outcome.message}`);
               break;
+            case 'existing-account':
             case 'declined':
             case 'invalid':
               break;

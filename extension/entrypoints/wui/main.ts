@@ -139,8 +139,8 @@ const T = {
   socketPath: { zh: '条目引用', en: 'entry ref' },
   copyRef: { zh: '复制条目引用（viper-cli get 用）', en: 'Copy entry ref (for viper-cli get)' },
   accountsRoHint: {
-    zh: '账号由登录保存拦截创建/更新；此处可手动增删改密码。',
-    en: 'Accounts are created/updated by the login save interceptor; you can also manage them here.',
+    zh: '账号由登录保存拦截创建；此处可手动增删账号、修改密码。',
+    en: 'Accounts are created by the login save interceptor; you can manage accounts and passwords here.',
   },
   add: { zh: '添加', en: 'Add' },
   autoArchive: { zh: '自动归档天数（0 = 关闭）', en: 'Auto-archive days (0 = off)' },

@@ -2,14 +2,14 @@ import { describe, expect, it } from 'vitest';
 
 import { ViperClient } from '../lib/client';
 import { MockCore } from '../lib/mock-core';
-import { defaultTitle, interceptLogin } from '../lib/save-intercept';
+import { defaultTitle, interceptLogin, type SavePrompt } from '../lib/save-intercept';
 
 /**
  * Save interception (spec stories 13, 17; ticket 08) at the message seam:
- * a captured login-form submit is confirmed with the user, then written
- * through the core's automatic path (numeric-suffix dedup on title
- * clashes — capture never blocks on naming). Writes happen only while
- * unlocked; a locked vault produces unlock guidance and NO write attempt.
+ * missing bookmarks/accounts are confirmed with the user, then written through
+ * the core's automatic path (numeric-suffix dedup on title clashes — capture
+ * never blocks on naming). Existing accounts are silent no-ops. Writes happen
+ * only while unlocked; a locked vault produces unlock guidance and NO write attempt.
  */
 
 const yes = () => Promise.resolve(true);
@@ -35,7 +35,7 @@ describe('defaultTitle', () => {
 describe('interceptLogin', () => {
   it('confirms, then creates a new bookmark via the automatic path', async () => {
     const { core, client } = await unlockedClient();
-    const prompted: Array<{ title: string; username: string; existing: boolean }> = [];
+    const prompted: SavePrompt[] = [];
     const outcome = await interceptLogin(
       client,
       { pageUrl: 'https://mail.example.com/login', username: 'alice', password: 'p@ss1' },
@@ -45,14 +45,13 @@ describe('interceptLogin', () => {
       },
     );
     expect(prompted).toEqual([
-      { title: 'mail.example.com', username: 'alice', existing: false },
+      { title: 'mail.example.com', username: 'alice', action: 'Save' },
     ]);
     expect(outcome).toEqual({
       kind: 'saved',
       bookmarkId: expect.any(String),
       title: 'mail.example.com',
       username: 'alice',
-      updated: false,
     });
     // The write went through the core protocol with a host rule attached.
     const write = core.requests.find((r) => r.op === 'save-login');
@@ -82,12 +81,17 @@ describe('interceptLogin', () => {
     expect(core.requests.some((r) => r.op === 'save-login')).toBe(false);
   });
 
-  it('attaches to the bookmark whose URL rule already matches the page', async () => {
+  it('offers Add account when the matched bookmark lacks the submitted username', async () => {
     const { core, client } = await unlockedClient();
+    const prompted: string[] = [];
+    const confirm = (prompt: SavePrompt) => {
+      prompted.push(prompt.action);
+      return yes();
+    };
     const first = await interceptLogin(
       client,
       { pageUrl: 'https://mail.example.com/login', username: 'alice', password: 'pw1' },
-      yes,
+      confirm,
     );
     if (first.kind !== 'saved') throw new Error('first save failed');
 
@@ -95,23 +99,15 @@ describe('interceptLogin', () => {
     const second = await interceptLogin(
       client,
       { pageUrl: 'https://mail.example.com/login', username: 'bob', password: 'pw2' },
-      yes,
+      confirm,
     );
     expect(second).toEqual({
       kind: 'saved',
       bookmarkId: first.bookmarkId,
       title: 'mail.example.com',
       username: 'bob',
-      updated: false,
     });
-
-    // Same username again (a password change on the site): updated in place.
-    const third = await interceptLogin(
-      client,
-      { pageUrl: 'https://mail.example.com/login', username: 'alice', password: 'pw1-new' },
-      yes,
-    );
-    expect(third).toMatchObject({ kind: 'saved', bookmarkId: first.bookmarkId, updated: true });
+    expect(prompted).toEqual(['Save', 'Add account']);
 
     // Still ONE bookmark — capture never multiplies entries for one site.
     const list = await client.list();
@@ -119,6 +115,37 @@ describe('interceptLogin', () => {
     expect(list.bookmarks).toHaveLength(1);
     expect(list.bookmarks[0].accounts.sort()).toEqual(['alice', 'bob']);
     void core;
+  });
+
+  it('silently ignores an existing username without updating its password', async () => {
+    const { core, client } = await unlockedClient();
+    const first = await interceptLogin(
+      client,
+      { pageUrl: 'https://mail.example.com/login', username: 'alice', password: 'pw1' },
+      yes,
+    );
+    if (first.kind !== 'saved') throw new Error('first save failed');
+    const writes = core.requests.filter((r) => r.op === 'save-login').length;
+
+    // Neither an identical login nor a changed password triggers Update.
+    for (const password of ['pw1', 'pw1-new']) {
+      let prompted = false;
+      const outcome = await interceptLogin(
+        client,
+        { pageUrl: 'https://mail.example.com/login', username: 'alice', password },
+        () => {
+          prompted = true;
+          return yes();
+        },
+      );
+      expect(outcome).toEqual({ kind: 'existing-account' });
+      expect(prompted).toBe(false);
+    }
+    expect(core.requests.filter((r) => r.op === 'save-login')).toHaveLength(writes);
+    await expect(client.getAccounts(first.bookmarkId)).resolves.toMatchObject({
+      result: 'accounts',
+      accounts: [{ username: 'alice', password: 'pw1' }],
+    });
   });
 
   it('dedups a clashing title with a numeric suffix instead of failing (story 13)', async () => {
@@ -141,7 +168,6 @@ describe('interceptLogin', () => {
       bookmarkId: expect.any(String),
       title: 'mail.example.com (2)',
       username: 'alice',
-      updated: false,
     });
   });
 
