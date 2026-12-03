@@ -1,3 +1,5 @@
+import { getDomain } from 'tldts';
+
 import { isError, type ViperClient } from './client';
 import type { AccountCredentials, ListBookmark } from './protocol';
 import { matchingBookmarks } from './url-match';
@@ -20,6 +22,38 @@ export type AutofillOutcome =
   | { kind: 'fill'; bookmark: ListBookmark; accounts: AccountCredentials[] }
   /** The core rejected the flow; `message` is its verbatim explanation. */
   | { kind: 'error'; message: string };
+
+/**
+ * Resolve the matching URL for a frame. A login iframe may borrow the top-page
+ * bookmark only when both URLs have the same registrable domain according to
+ * the Public Suffix List (for example www.jd.com and passport.jd.com).
+ * Unrelated sites, different public-suffix tenants, protocol changes and
+ * malformed URLs keep using their own URL, so third-party frames cannot read
+ * the top site's credentials. Exact hostnames still work without a suffix.
+ */
+export function resolveAutofillUrl(frameUrl: string, topUrl?: string): string {
+  if (!topUrl) return frameUrl;
+  try {
+    const frame = new URL(frameUrl);
+    const top = new URL(topUrl);
+    if (
+      frame.protocol !== top.protocol ||
+      (frame.protocol !== 'https:' && frame.protocol !== 'http:')
+    ) {
+      return frameUrl;
+    }
+    const frameHost = frame.hostname.toLowerCase().replace(/\.$/, '');
+    const topHost = top.hostname.toLowerCase().replace(/\.$/, '');
+    const frameDomain = getDomain(frameHost, { allowPrivateDomains: true });
+    const topDomain = getDomain(topHost, { allowPrivateDomains: true });
+    if (frameHost === topHost || (frameDomain && frameDomain === topDomain)) {
+      return top.href;
+    }
+    return frameUrl;
+  } catch {
+    return frameUrl;
+  }
+}
 
 /**
  * Resolve the page URL to fillable credentials: list → match → fetch.

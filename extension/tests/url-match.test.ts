@@ -38,6 +38,15 @@ describe('matchesRule', () => {
         false,
       );
     });
+
+    it('hostname equality is not substring/suffix: firefoX.com ≠ x.com', () => {
+      // 搜索是子串匹配（accounts.firefox.com 含 "x.com" 会被搜出），
+      // host 匹配不是：两条规则在两种方向上都不得互相命中
+      expect(matchesRule({ url: 'https://accounts.firefox.com/', match: 'host' }, 'https://x.com/')).toBe(false);
+      expect(matchesRule({ url: 'https://x.com/', match: 'host' }, 'https://accounts.firefox.com/')).toBe(false);
+      expect(matchesRule({ url: 'https://notx.com/', match: 'host' }, 'https://x.com/')).toBe(false);
+      expect(matchesRule({ url: 'https://x.com.evil.com/', match: 'host' }, 'https://x.com/')).toBe(false);
+    });
   });
 
   describe('exact', () => {

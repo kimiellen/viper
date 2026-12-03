@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { autofillForUrl } from '../lib/autofill';
+import { autofillForUrl, resolveAutofillUrl } from '../lib/autofill';
 import { ViperClient } from '../lib/client';
 import { MockCore } from '../lib/mock-core';
 
@@ -116,5 +116,37 @@ describe('autofillForUrl', () => {
     const outcome = await autofillForUrl(client, PAGE);
     expect(outcome.kind).toBe('error');
     if (outcome.kind === 'error') expect(outcome.message).toBeTruthy();
+  });
+});
+
+describe('resolveAutofillUrl', () => {
+  it('allows login frames on the same registrable domain, including multi-part suffixes', () => {
+    expect(
+      resolveAutofillUrl('https://passport.jd.com/uc/newPopupLogin', 'https://www.jd.com/'),
+    ).toBe('https://www.jd.com/');
+    expect(
+      resolveAutofillUrl(
+        'https://passport.example.co.uk/login',
+        'https://www.example.co.uk/',
+      ),
+    ).toBe('https://www.example.co.uk/');
+    expect(
+      resolveAutofillUrl('https://passport.example.com/login', 'https://mail.example.com/'),
+    ).toBe('https://mail.example.com/');
+  });
+
+  it('denies unrelated sites, public-suffix tenants and protocol downgrades', () => {
+    const unrelated = 'https://evil.co.uk/login';
+    expect(resolveAutofillUrl(unrelated, 'https://www.example.co.uk/')).toBe(unrelated);
+    const otherTenant = 'https://other.github.io/login';
+    expect(resolveAutofillUrl(otherTenant, 'https://www.github.io/')).toBe(otherTenant);
+    const downgraded = 'http://passport.jd.com/login';
+    expect(resolveAutofillUrl(downgraded, 'https://www.jd.com/')).toBe(downgraded);
+  });
+
+  it('falls back to the frame URL without a valid top-page URL', () => {
+    const frame = 'https://passport.jd.com/login';
+    expect(resolveAutofillUrl(frame)).toBe(frame);
+    expect(resolveAutofillUrl(frame, 'not-a-url')).toBe(frame);
   });
 });

@@ -10,6 +10,10 @@ import { createGroupsStore, type GroupsStorageLike } from '../lib/groups';
 import { LauncherManager, LAUNCHER_SOURCE_KEY, type LauncherSource } from '../lib/launcher';
 import type { DisplayLike } from '../lib/launcher-size';
 import { NativeChannel, type FrameTransport } from '../lib/native';
+import {
+  createPickedAccountStore,
+  relayPickedAccountMessage,
+} from '../lib/picked-account';
 import { PromptWatcher } from '../lib/prompts';
 import { SessionController, wireIdleLock } from '../lib/session-controller';
 import {
@@ -126,6 +130,10 @@ export default defineBackground(() => {
     local: browser.storage.local as unknown as GroupsStorageLike,
     session: browser.storage.session as unknown as GroupsStorageLike,
   });
+
+  // 分步登录账号记忆只由 background 访问；content script 经消息中继，
+  // 无需把包含其他会话状态的 storage.session 开放给所有内容脚本。
+  const pickedAccounts = createPickedAccountStore(browser.storage.session);
 
   const groupSync = createGroupSync({
     groups,
@@ -304,6 +312,16 @@ export default defineBackground(() => {
       void launcher.openInSource(message.url, sender.tab?.windowId);
       return undefined;
     }
+    // content script 的分步登录账号记忆：background 持有 storage.session，
+    // 并按发送方 tab/frame 隔离；异步 sendResponse 与 core-request 同口径。
+    const pickedAccountResponse = relayPickedAccountMessage(pickedAccounts, message, {
+      tabId: sender.tab?.id,
+      frameId: sender.frameId,
+    });
+    if (pickedAccountResponse) {
+      void pickedAccountResponse.then(sendResponse);
+      return true;
+    }
     // content script：锁定态 autofill 引导 → 打开/聚焦 wui 解锁页（不 toggle）。
     if (message?.type === 'viper:open-launcher') {
       void launcher.show();
@@ -387,12 +405,15 @@ export default defineBackground(() => {
     }
   }
 
-  /** Alt+P：当前页面主动填充；锁定态由 content script 引导打开 wui 解锁页 */
+  /** Alt+P：当前页面主动填充；topUrl 供同站点登录 iframe 匹配顶层书签 */
   async function handleAutofill(): Promise<void> {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     if (tab?.id === undefined || !tab.url) return;
     try {
-      await browser.tabs.sendMessage(tab.id, { type: 'viper:autofill-now' });
+      await browser.tabs.sendMessage(tab.id, {
+        type: 'viper:autofill-now',
+        topUrl: tab.url,
+      });
     } catch {
       // 无 content script（扩展重载前的页面 / chrome:// 等）→ 无事可做
     }

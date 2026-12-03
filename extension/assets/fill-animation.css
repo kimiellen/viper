@@ -1,0 +1,28 @@
+/*
+ * Alt+P 填充反馈：被填充字段短暂弹跳（vipper 移植，对齐 Bitwarden autofill.css
+ * 的 bitwardenfill）。类由 content.ts 在填充后添加、200ms 后移除；类名与关键帧名
+ * 都带 viper 前缀，避免污染页面。
+ */
+@keyframes viperfill {
+  0% {
+    transform: scale(1, 1);
+  }
+
+  50% {
+    transform: scale(1.2, 1.2);
+  }
+
+  100% {
+    transform: scale(1, 1);
+  }
+}
+
+.viper-animated-fill {
+  animation: viperfill 200ms ease-in-out 0ms 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .viper-animated-fill {
+    animation: none;
+  }
+}
